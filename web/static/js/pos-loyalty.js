@@ -29,8 +29,9 @@
     if (pricing.discount_label) {
       tags.push(pricing.discount_label);
     }
-    if (pricing.discount_cents > 0) {
-      tags.push(`共省 ${money(pricing.discount_cents)}`);
+    const nonFreeFlowDisc = (pricing.discount_cents || 0) - (pricing.free_flow_discount_cents || 0);
+    if (nonFreeFlowDisc > 0) {
+      tags.push(`共省 ${money(nonFreeFlowDisc)}`);
     }
     if (pricing.balance_paid_cents > 0 && pricing.external_paid_cents > 0) {
       const extName = method === 'cash' ? '现金' : (method === 'card' ? '刷卡' : (method === 'other' ? '其他' : '扫码'));
@@ -83,6 +84,7 @@
     const discountNote = document.getElementById('discount-note');
 
     const togglePanelBtn = document.getElementById('toggle-loyalty-panel');
+    const togglePanelState = document.getElementById('toggle-loyalty-state');
     const loyaltyPanel = document.getElementById('loyalty-panel');
 
     const selTotal = document.getElementById('sel-total');
@@ -193,9 +195,15 @@
       }
       if (payBtn) {
         payBtn.disabled = false;
-        payBtn.textContent = pricing.amount_cents === 0
-          ? '确认 0 元核销'
-          : '结账所选 · ' + money(pricing.amount_cents);
+        if (pricing.free_flow_cups > 0 && pricing.amount_cents === 0) {
+          payBtn.textContent = `畅饮记账 ${pricing.free_flow_cups} 杯（¥0 · 不关台）`;
+        } else if (pricing.free_flow_cups > 0 && pricing.amount_cents > 0) {
+          payBtn.textContent = '记账并结账 · ' + money(pricing.amount_cents);
+        } else {
+          payBtn.textContent = pricing.amount_cents === 0
+            ? '确认 0 元核销'
+            : '结账所选 · ' + money(pricing.amount_cents);
+        }
       }
     }
 
@@ -356,11 +364,72 @@
 
     // 优惠面板折叠
     if (togglePanelBtn && loyaltyPanel) {
-      togglePanelBtn.addEventListener('click', () => {
-        const open = loyaltyPanel.hidden;
-        loyaltyPanel.hidden = !open;
+      const syncToggleLabel = () => {
+        const open = !loyaltyPanel.hidden;
         togglePanelBtn.setAttribute('aria-expanded', String(open));
+        if (togglePanelState) togglePanelState.textContent = open ? '收起' : '展开';
+      };
+      syncToggleLabel();
+      togglePanelBtn.addEventListener('click', () => {
+        loyaltyPanel.hidden = !loyaltyPanel.hidden;
+        syncToggleLabel();
       });
+    }
+
+    // 畅饮先收费开通 / 追加人数折叠与费用预览
+    const toggleFFStart = document.getElementById('toggle-ff-start');
+    const ffStartForm = document.getElementById('freeflow-start-form');
+    const ffStartRule = document.getElementById('ff-start-rule');
+    const ffStartCount = document.getElementById('ff-start-headcount');
+    const ffStartRestrict = document.getElementById('ff-start-restriction');
+    const ffStartSubmit = document.getElementById('ff-start-submit');
+    const updateFFStartFee = () => {
+      if (!ffStartRule || !ffStartCount || !ffStartSubmit) return;
+      const opt = ffStartRule.options && ffStartRule.selectedIndex >= 0 ? ffStartRule.options[ffStartRule.selectedIndex] : null;
+      const unitCents = opt ? (parseInt(opt.dataset.unitCents, 10) || 0) : 0;
+      const cnt = Math.max(1, parseInt(ffStartCount.value, 10) || 1);
+      if (ffStartRestrict) {
+        ffStartRestrict.textContent = opt && opt.dataset.restriction ? '适用：' + opt.dataset.restriction : '';
+      }
+      ffStartSubmit.textContent = unitCents > 0
+        ? `收款 ${money(unitCents * cnt)} 并开通畅饮`
+        : '收款并开通畅饮';
+    };
+    if (toggleFFStart && ffStartForm) {
+      toggleFFStart.addEventListener('click', () => {
+        const open = ffStartForm.hidden;
+        ffStartForm.hidden = !open;
+        toggleFFStart.setAttribute('aria-expanded', String(open));
+      });
+      if (ffStartRule) ffStartRule.addEventListener('change', updateFFStartFee);
+      if (ffStartCount) {
+        ffStartCount.addEventListener('input', updateFFStartFee);
+        ffStartCount.addEventListener('change', updateFFStartFee);
+      }
+      updateFFStartFee();
+    }
+
+    const toggleFFAdd = document.getElementById('toggle-ff-add');
+    const ffAddForm = document.getElementById('freeflow-add-form');
+    const ffAddCount = document.getElementById('ff-add-headcount');
+    const ffAddSubmit = document.getElementById('ff-add-submit');
+    const updateFFAddFee = () => {
+      if (!ffAddCount || !ffAddSubmit) return;
+      const unitCents = parseInt(ffAddCount.dataset.unitCents, 10) || 0;
+      const cnt = Math.max(1, parseInt(ffAddCount.value, 10) || 1);
+      if (unitCents > 0) ffAddSubmit.textContent = `收费加人 · ${money(unitCents * cnt)}`;
+    };
+    if (toggleFFAdd && ffAddForm) {
+      toggleFFAdd.addEventListener('click', () => {
+        const open = ffAddForm.hidden;
+        ffAddForm.hidden = !open;
+        toggleFFAdd.setAttribute('aria-expanded', String(open));
+      });
+      if (ffAddCount) {
+        ffAddCount.addEventListener('input', updateFFAddFee);
+        ffAddCount.addEventListener('change', updateFFAddFee);
+      }
+      updateFFAddFee();
     }
 
     // 预设折扣胶囊与自定义切换

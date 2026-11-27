@@ -124,7 +124,7 @@ func ToggleTier(ctx context.Context, pool *pgxpool.Pool, id int64) error {
 
 func ListDiscountRules(ctx context.Context, q platform.Querier, onlyActive bool) ([]DiscountRule, error) {
 	sqlStr := `select id, name, kind, discount_bps, fixed_cents, round_unit_cents, scope,
-		min_amount_cents, allow_staff, stack_with_member, active, sort_order
+		min_amount_cents, allowed_taps, max_unit_cents, allow_staff, stack_with_member, active, sort_order
 		from discount_rules`
 	if onlyActive {
 		sqlStr += ` where active`
@@ -139,7 +139,7 @@ func ListDiscountRules(ctx context.Context, q platform.Querier, onlyActive bool)
 	for rows.Next() {
 		var r DiscountRule
 		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.DiscountBPS, &r.FixedCents, &r.RoundUnitCents,
-			&r.Scope, &r.MinAmountCents, &r.AllowStaff, &r.StackWithMember, &r.Active, &r.SortOrder); err != nil {
+			&r.Scope, &r.MinAmountCents, &r.AllowedTaps, &r.MaxUnitCents, &r.AllowStaff, &r.StackWithMember, &r.Active, &r.SortOrder); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -150,10 +150,10 @@ func ListDiscountRules(ctx context.Context, q platform.Querier, onlyActive bool)
 func GetDiscountRule(ctx context.Context, q platform.Querier, id int64) (DiscountRule, error) {
 	var r DiscountRule
 	err := q.QueryRow(ctx, `select id, name, kind, discount_bps, fixed_cents, round_unit_cents, scope,
-		min_amount_cents, allow_staff, stack_with_member, active, sort_order
+		min_amount_cents, allowed_taps, max_unit_cents, allow_staff, stack_with_member, active, sort_order
 		from discount_rules where id=$1`, id).
 		Scan(&r.ID, &r.Name, &r.Kind, &r.DiscountBPS, &r.FixedCents, &r.RoundUnitCents,
-			&r.Scope, &r.MinAmountCents, &r.AllowStaff, &r.StackWithMember, &r.Active, &r.SortOrder)
+			&r.Scope, &r.MinAmountCents, &r.AllowedTaps, &r.MaxUnitCents, &r.AllowStaff, &r.StackWithMember, &r.Active, &r.SortOrder)
 	return r, err
 }
 
@@ -183,6 +183,8 @@ func SaveDiscountRule(ctx context.Context, pool *pgxpool.Pool, r DiscountRule) (
 		}
 		r.FixedCents = 0
 		r.RoundUnitCents = 100
+		r.AllowedTaps = ""
+		r.MaxUnitCents = 0
 		r.StackWithMember = false
 	case "fixed":
 		if r.FixedCents <= 0 {
@@ -190,6 +192,8 @@ func SaveDiscountRule(ctx context.Context, pool *pgxpool.Pool, r DiscountRule) (
 		}
 		r.DiscountBPS = 10000
 		r.RoundUnitCents = 100
+		r.AllowedTaps = ""
+		r.MaxUnitCents = 0
 		r.StackWithMember = false
 	case "round_down":
 		if r.RoundUnitCents <= 0 {
@@ -197,10 +201,31 @@ func SaveDiscountRule(ctx context.Context, pool *pgxpool.Pool, r DiscountRule) (
 		}
 		r.DiscountBPS = 10000
 		r.FixedCents = 0
+		r.AllowedTaps = ""
+		r.MaxUnitCents = 0
 	case "comp":
 		r.DiscountBPS = 0
 		r.FixedCents = 0
 		r.RoundUnitCents = 100
+		r.AllowedTaps = ""
+		r.MaxUnitCents = 0
+		r.StackWithMember = false
+	case "free_flow":
+		if r.FixedCents <= 0 {
+			return 0, platform.UserErr("畅饮人均收费必须大于 0")
+		}
+		if r.MaxUnitCents < 0 {
+			return 0, platform.UserErr("畅饮单杯价格上限不能为负")
+		}
+		taps, err := ValidateAllowedTaps(r.AllowedTaps)
+		if err != nil {
+			return 0, err
+		}
+		r.AllowedTaps = taps
+		r.Scope = "beer"
+		r.DiscountBPS = 10000
+		r.RoundUnitCents = 100
+		r.MinAmountCents = 0
 		r.StackWithMember = false
 	default:
 		return 0, platform.UserErr("不支持的折扣类型")
@@ -210,17 +235,17 @@ func SaveDiscountRule(ctx context.Context, pool *pgxpool.Pool, r DiscountRule) (
 	var err error
 	if r.ID == 0 {
 		err = pool.QueryRow(ctx, `insert into discount_rules
-			(name, kind, discount_bps, fixed_cents, round_unit_cents, scope, min_amount_cents, allow_staff, stack_with_member, active, sort_order)
-			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`,
+			(name, kind, discount_bps, fixed_cents, round_unit_cents, scope, min_amount_cents, allowed_taps, max_unit_cents, allow_staff, stack_with_member, active, sort_order)
+			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) returning id`,
 			r.Name, r.Kind, r.DiscountBPS, r.FixedCents, r.RoundUnitCents, r.Scope, r.MinAmountCents,
-			r.AllowStaff, r.StackWithMember, r.Active, r.SortOrder).Scan(&id)
+			r.AllowedTaps, r.MaxUnitCents, r.AllowStaff, r.StackWithMember, r.Active, r.SortOrder).Scan(&id)
 	} else {
 		err = pool.QueryRow(ctx, `update discount_rules
 			set name=$2, kind=$3, discount_bps=$4, fixed_cents=$5, round_unit_cents=$6, scope=$7,
-			    min_amount_cents=$8, allow_staff=$9, stack_with_member=$10, active=$11, sort_order=$12
+			    min_amount_cents=$8, allowed_taps=$9, max_unit_cents=$10, allow_staff=$11, stack_with_member=$12, active=$13, sort_order=$14
 			where id=$1 returning id`,
 			r.ID, r.Name, r.Kind, r.DiscountBPS, r.FixedCents, r.RoundUnitCents, r.Scope, r.MinAmountCents,
-			r.AllowStaff, r.StackWithMember, r.Active, r.SortOrder).Scan(&id)
+			r.AllowedTaps, r.MaxUnitCents, r.AllowStaff, r.StackWithMember, r.Active, r.SortOrder).Scan(&id)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, platform.UserErr("找不到这个折扣规则")
@@ -252,6 +277,35 @@ func DeleteDiscountRule(ctx context.Context, pool *pgxpool.Pool, id int64) error
 		return platform.UserErr("找不到这个折扣规则")
 	}
 	return nil
+}
+
+// LoadOrderActiveFreeFlow 读取某台位订单当前有效畅饮会话及已记账杯数；forUpdate=true 时仅锁 order_free_flows 行后再汇总已记账数据。
+func LoadOrderActiveFreeFlow(ctx context.Context, q platform.Querier, orderID int64, forUpdate bool) (*FreeFlowSession, error) {
+	if orderID <= 0 {
+		return nil, nil
+	}
+	sqlStr := `select id, order_id, discount_rule_id, rule_name, unit_price_cents, headcount,
+		total_paid_cents, allowed_taps, max_unit_cents, status, started_at, ended_at, actor, note
+		from order_free_flows where order_id=$1 and status='active'`
+	if forUpdate {
+		sqlStr += ` for update`
+	}
+	var ff FreeFlowSession
+	err := q.QueryRow(ctx, sqlStr, orderID).Scan(
+		&ff.ID, &ff.OrderID, &ff.DiscountRuleID, &ff.RuleName, &ff.UnitPriceCents, &ff.Headcount,
+		&ff.TotalPaidCents, &ff.AllowedTaps, &ff.MaxUnitCents, &ff.Status, &ff.StartedAt, &ff.EndedAt, &ff.Actor, &ff.Note)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := q.QueryRow(ctx, `select coalesce(sum(qty), 0)::int, coalesce(sum(ml * qty), 0)::int
+		from order_items where free_flow_id=$1 and kind='beer' and paid_at is not null`, ff.ID).
+		Scan(&ff.RecordedCups, &ff.RecordedML); err != nil {
+		return nil, err
+	}
+	return &ff, nil
 }
 
 // ---------- 月卡方案模板 ----------

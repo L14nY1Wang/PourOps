@@ -12,6 +12,8 @@ import (
 // LoyaltyInsights 汇总统计周期内的优惠让利、储值消耗与充值/售卡预收资金，以及当前在效会员/余额快照。
 type LoyaltyInsights struct {
 	DiscountTotal         int64
+	FreeFlowRevenueCents  int64
+	FreeFlowCups          int64
 	PassCupsRedeemed      int64
 	PassSavedCents        int64
 	BalanceConsumedCents  int64
@@ -30,7 +32,10 @@ func (l LoyaltyInsights) TotalCashInflowCents() int64 {
 }
 
 func (l LoyaltyInsights) DiscountTotalText() string { return platform.PriceText(int(l.DiscountTotal)) }
-func (l LoyaltyInsights) PassSavedText() string     { return platform.PriceText(int(l.PassSavedCents)) }
+func (l LoyaltyInsights) FreeFlowRevenueText() string {
+	return platform.PriceText(int(l.FreeFlowRevenueCents))
+}
+func (l LoyaltyInsights) PassSavedText() string { return platform.PriceText(int(l.PassSavedCents)) }
 func (l LoyaltyInsights) BalanceConsumedText() string {
 	return platform.PriceText(int(l.BalanceConsumedCents))
 }
@@ -57,13 +62,22 @@ func (l LoyaltyInsights) TotalBalanceLiabilityText() string {
 func LoadLoyaltyInsights(ctx context.Context, tx pgx.Tx, start, end, now time.Time) (LoyaltyInsights, error) {
 	var out LoyaltyInsights
 	err := tx.QueryRow(ctx, `
-		select coalesce(sum(discount_cents), 0)::bigint,
+		select coalesce(sum(greatest(discount_cents - free_flow_discount_cents, 0)), 0)::bigint,
 		       coalesce(sum(balance_paid_cents), 0)::bigint,
 		       coalesce(sum(coalesce(external_paid_cents, amount_cents)), 0)::bigint
 		from payments
 		where created_at >= $1 and created_at < $2`, start, end).
 		Scan(&out.DiscountTotal, &out.BalanceConsumedCents, &out.ExternalReceivedCents)
 	if err != nil {
+		return out, err
+	}
+
+	if err := tx.QueryRow(ctx, `
+		select coalesce(sum(coalesce(paid_cents, unit_cents::bigint * qty)) filter (where kind = 'free_flow'), 0)::bigint,
+		       coalesce(sum(qty) filter (where kind = 'beer' and free_flow_id is not null), 0)::bigint
+		from order_items
+		where paid_at >= $1 and paid_at < $2`, start, end).
+		Scan(&out.FreeFlowRevenueCents, &out.FreeFlowCups); err != nil {
 		return out, err
 	}
 

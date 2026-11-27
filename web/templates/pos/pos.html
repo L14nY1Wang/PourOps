@@ -29,6 +29,7 @@
   button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation}
   a{color:inherit;text-decoration:none}
   h1,h2,h3,h4,p,ul{margin:0}
+  [hidden]{display:none!important}
   :focus-visible{outline:3px solid var(--cobalt);outline-offset:2px}
   @media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
 
@@ -140,6 +141,13 @@
   .spot.is-busy::before{
     content:"";position:absolute;left:0;top:10px;bottom:10px;width:3.5px;border-radius:0 3px 3px 0;background:var(--cobalt);
   }
+  .spot.is-freeflow{
+    background:linear-gradient(155deg,#eefaf5,#def5ec);
+    border-color:#93d6bf;box-shadow:0 6px 18px -12px rgba(11,138,104,.32);
+  }
+  .spot.is-freeflow::before{background:var(--foam)}
+  .spot.is-freeflow .spot-meta{color:var(--foam);font-weight:650}
+  .pill-ff{background:var(--foam-soft);color:var(--foam)}
   .spot-top{display:flex;align-items:center;justify-content:space-between;gap:.35rem}
   .spot-name{font-size:1rem;font-weight:750;letter-spacing:-.01em}
   .spot-meta{font-family:var(--mono);font-size:.76rem;color:var(--ink-2);font-variant-numeric:tabular-nums}
@@ -299,6 +307,32 @@
   }
   .loyalty-note-input{margin-top:.4rem}
 
+  .freeflow-card{
+    margin-bottom:.85rem;padding:.68rem .78rem;border:1px solid #b5decb;border-radius:var(--r);
+    background:linear-gradient(180deg,#f3fbf7,#ffffff);
+  }
+  .freeflow-card.is-idle{border-color:var(--line);background:var(--inset)}
+  .freeflow-head{display:flex;align-items:center;justify-content:space-between;gap:.45rem;font-size:.82rem}
+  .freeflow-head strong{color:var(--foam);font-size:.85rem}
+  .freeflow-meta{margin:.25rem 0 .45rem;font-size:.73rem;color:var(--ink-2);line-height:1.45}
+  .freeflow-actions{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center}
+  .freeflow-form{margin-top:.55rem;padding-top:.55rem;border-top:1px dashed #c6e6d6;display:flex;flex-direction:column;gap:.45rem}
+  .freeflow-grid{display:grid;grid-template-columns:1fr 1fr;gap:.4rem}
+  .freeflow-form input,.freeflow-form select{
+    width:100%;min-height:32px;padding:.24rem .5rem;border:1px solid var(--line);border-radius:8px;background:var(--card);font-size:.76rem;color:var(--ink);
+  }
+  .freeflow-form label{display:block;margin-bottom:.15rem;font-size:.69rem;font-weight:700;color:var(--ink-3)}
+  .ff-hint{margin:0;font-size:.71rem;color:var(--foam);font-weight:600}
+  .ff-badge{
+    display:inline-flex;align-items:center;padding:.06rem .38rem;margin-left:.28rem;border-radius:999px;
+    background:var(--foam-soft);color:var(--foam);font-size:.67rem;font-weight:700;vertical-align:middle;
+  }
+  .mini-danger{border-color:#efc2c7;color:var(--danger)}
+  .mini-danger:hover{background:var(--danger-soft);border-color:var(--danger);color:var(--danger)}
+  .cup.is-freeflow{background:var(--foam-soft);border-color:#9ddbc5;color:var(--foam)}
+  .cup.is-freeflow:hover:not(:disabled){background:#d0f0e4;border-color:var(--foam)}
+  .cup-ff{font-size:.62rem;font-weight:800;line-height:1.1;opacity:.92}
+
   dialog.pos-modal{
     width:min(28rem,calc(100vw - 2rem));padding:0;border:1px solid var(--line);border-radius:var(--r-lg);
     background:var(--card);color:var(--ink);box-shadow:0 24px 60px rgba(15,28,46,.28);
@@ -349,7 +383,6 @@
 
   .catalog-body{padding:1.25rem clamp(1rem,3vw,2rem) 3rem}
   .cat + .cat{margin-top:2rem}
-  .cat[hidden]{display:none}
   .cat-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:.35rem .65rem;margin-bottom:.9rem}
   .cat-head h3{display:flex;align-items:center;gap:.5rem;font-size:.96rem;font-weight:800}
   .cat-head h3::before{content:"";width:4px;height:15px;border-radius:2px;background:var(--cobalt)}
@@ -363,7 +396,6 @@
   .form-reset{margin:0}
 
   .tile-form{display:contents}
-  .tile-form[hidden]{display:none}
   .tile{
     position:relative;display:flex;flex-direction:column;gap:.34rem;min-width:0;min-height:10.8rem;
     padding:1rem;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:var(--r-lg);
@@ -466,6 +498,7 @@
     .dock-sum{margin-bottom:.45rem}
     .dock-sum strong{font-size:1.4rem}
     .btn.pay{min-height:50px}
+    .loyalty-panel{max-height:52dvh;overflow-y:auto}
   }
 
   @media(max-width:560px){
@@ -576,6 +609,81 @@
           </div>
         </section>
 
+        {{if .Order.FreeFlow}}
+        <section class="freeflow-card" aria-label="畅饮活动">
+          <div class="freeflow-head">
+            <strong>{{.Order.FreeFlow.RuleName}} · 畅饮中</strong>
+            <span class="pill pill-ff">{{.Order.FreeFlow.Headcount}}人 · {{.Order.FreeFlow.TotalPaidText}}</span>
+          </div>
+          <p class="freeflow-meta">
+            范围：{{.Order.FreeFlow.RestrictionText}}<br>
+            已记账 {{.Order.FreeFlow.RecordedCups}} 杯（{{.Order.FreeFlow.RecordedML}}ml）· 活动内点酒自动 ¥0
+          </p>
+          <div class="freeflow-actions">
+            <button class="mini" type="button" id="toggle-ff-add" aria-expanded="false" aria-controls="freeflow-add-form">+ 追加人数</button>
+            <form class="form-reset" method="post" action="/pos/order/{{.Order.ID}}/free-flow/end" id="freeflow-end-form" onsubmit="return confirm('确认结束畅饮并清台关单？若篮子里还有未记账/未结账商品，请先点底部记账或结账。')">
+              <button class="mini mini-danger" type="submit">结束畅饮并清台</button>
+            </form>
+          </div>
+          <form class="freeflow-form" id="freeflow-add-form" method="post" action="/pos/order/{{.Order.ID}}/free-flow/add" hidden>
+            <input type="hidden" name="idempotency_key" value="{{$.PayToken}}-ffa">
+            <div class="freeflow-grid">
+              <div>
+                <label for="ff-add-headcount">追加人数</label>
+                <input id="ff-add-headcount" name="headcount" type="number" min="1" max="50" value="1" data-unit-cents="{{.Order.FreeFlow.UnitPriceCents}}">
+              </div>
+              <div>
+                <label for="ff-add-method">收款方式</label>
+                <select id="ff-add-method" name="method">
+                  <option value="qr">扫码</option>
+                  <option value="cash">现金</option>
+                  <option value="card">刷卡</option>
+                  <option value="other">其他</option>
+                </select>
+              </div>
+            </div>
+            <input type="text" name="note" maxlength="200" placeholder="加人备注（选填）">
+            <button class="btn primary small block" type="submit" id="ff-add-submit">收费加人 · {{.Order.FreeFlow.UnitPriceText}}</button>
+          </form>
+        </section>
+        {{else if .FreeFlowRules}}
+        <section class="freeflow-card is-idle" aria-label="畅饮活动">
+          <div class="freeflow-head">
+            <span>畅饮活动（先收费再记账）</span>
+            <button class="mini" type="button" id="toggle-ff-start" aria-expanded="false" aria-controls="freeflow-start-form">开通畅饮</button>
+          </div>
+          <form class="freeflow-form" id="freeflow-start-form" method="post" action="/pos/order/{{.Order.ID}}/free-flow/start" hidden>
+            <input type="hidden" name="idempotency_key" value="{{$.PayToken}}-ffs">
+            <div>
+              <label for="ff-start-rule">选择畅饮方案</label>
+              <select id="ff-start-rule" name="rule_id">
+                {{range $.FreeFlowRules}}
+                <option value="{{.ID}}" data-unit-cents="{{.FixedCents}}" data-restriction="{{.FreeFlowRestrictionText}}">{{.Name}} · {{.FreeFlowRestrictionText}}</option>
+                {{end}}
+              </select>
+            </div>
+            <p class="ff-hint" id="ff-start-restriction"></p>
+            <div class="freeflow-grid">
+              <div>
+                <label for="ff-start-headcount">畅饮人数</label>
+                <input id="ff-start-headcount" name="headcount" type="number" min="1" max="50" value="1">
+              </div>
+              <div>
+                <label for="ff-start-method">收款方式</label>
+                <select id="ff-start-method" name="method">
+                  <option value="qr">扫码</option>
+                  <option value="cash">现金</option>
+                  <option value="card">刷卡</option>
+                  <option value="other">其他</option>
+                </select>
+              </div>
+            </div>
+            <input type="text" name="note" maxlength="200" placeholder="畅饮备注（选填）">
+            <button class="btn primary small block" type="submit" id="ff-start-submit">收款并开通畅饮</button>
+          </form>
+        </section>
+        {{end}}
+
         <form method="post" action="/pos/order/{{.Order.ID}}/pay" id="pay-form">
           <input type="hidden" name="idempotency_key" value="{{.PayToken}}">
           <input type="hidden" name="expected_total_cents" id="expected-total-cents" value="">
@@ -599,7 +707,7 @@
               {{range .Lines}}
               <div class="line" data-amount="{{.Amount}}">
                 <input class="line-check" type="checkbox" name="items" value="{{.ID}}" checked aria-label="结 {{.Name}} {{.Detail}}">
-                <span class="line-detail">{{.Detail}}</span>
+                <span class="line-detail">{{.Detail}}{{if and $.Order.FreeFlow (eq .Kind "beer") ($.Order.FreeFlow.CoversBeer .TapNo .UnitCents)}} <span class="ff-badge">畅饮 ¥0</span>{{end}}</span>
                 <span class="line-amount">{{.AmountText}}</span>
                 <span class="stepper">
                   <button class="step" type="submit" formaction="/pos/order/{{$.Order.ID}}/item/{{.ID}}/less" aria-label="减一份 {{.Name}} {{.Detail}}">−</button>
@@ -633,7 +741,7 @@
           <div class="dock">
             <button class="loyalty-toggle" type="button" id="toggle-loyalty-panel" aria-expanded="false" aria-controls="loyalty-panel">
               <span>优惠 / 月卡 / 收款方式</span>
-              <span>展开/收起</span>
+              <span id="toggle-loyalty-state">展开</span>
             </button>
             <div class="loyalty-panel" id="loyalty-panel" hidden>
               <div class="loyalty-check" id="loyalty-pass-row" hidden>
@@ -728,12 +836,12 @@
           {{range .}}
           <form class="spot-form" method="post" action="/pos/open">
             <input type="hidden" name="spot" value="{{.Key}}">
-            <button class="spot{{if .Busy}} is-busy{{end}}" type="submit" aria-label="{{.Label}}，{{if .Busy}}在用，{{.Items}} 件，{{.TotalText}}{{else}}空台，点一下开单{{end}}">
+            <button class="spot{{if .Busy}} is-busy{{end}}{{if .FreeFlowActive}} is-freeflow{{end}}" type="submit" aria-label="{{.Label}}，{{if .FreeFlowActive}}{{.FreeFlowLabel}}{{else if .Busy}}在用，{{.Items}} 件，{{.TotalText}}{{else}}空台，点一下开单{{end}}">
               <span class="spot-top">
                 <span class="spot-name">{{.Label}}</span>
-                <span class="pill {{if .Busy}}pill-live{{else}}pill-muted{{end}}">{{if .Busy}}在用{{else}}空台{{end}}</span>
+                <span class="pill {{if .FreeFlowActive}}pill-ff{{else if .Busy}}pill-live{{else}}pill-muted{{end}}">{{if .FreeFlowActive}}畅饮中{{else if .Busy}}在用{{else}}空台{{end}}</span>
               </span>
-              <span class="spot-meta">{{if .Busy}}{{.Items}} 件 · {{.TotalText}}{{else}}点一下开单{{end}}</span>
+              <span class="spot-meta">{{if .FreeFlowActive}}{{.FreeFlowLabel}}{{if gt .Items 0}} · {{.Items}} 未记{{end}}{{else if .Busy}}{{.Items}} 件 · {{.TotalText}}{{else}}点一下开单{{end}}</span>
             </button>
           </form>
           {{end}}
@@ -751,12 +859,12 @@
           {{range .}}
           <form class="spot-form" method="post" action="/pos/open">
             <input type="hidden" name="spot" value="{{.Key}}">
-            <button class="spot{{if .Busy}} is-busy{{end}}" type="submit" aria-label="{{.Label}}，{{if .Busy}}在用，{{.Items}} 件，{{.TotalText}}{{else}}空台，点一下开单{{end}}">
+            <button class="spot{{if .Busy}} is-busy{{end}}{{if .FreeFlowActive}} is-freeflow{{end}}" type="submit" aria-label="{{.Label}}，{{if .FreeFlowActive}}{{.FreeFlowLabel}}{{else if .Busy}}在用，{{.Items}} 件，{{.TotalText}}{{else}}空台，点一下开单{{end}}">
               <span class="spot-top">
                 <span class="spot-name">{{.Label}}</span>
-                <span class="pill {{if .Busy}}pill-live{{else}}pill-muted{{end}}">{{if .Busy}}在用{{else}}空台{{end}}</span>
+                <span class="pill {{if .FreeFlowActive}}pill-ff{{else if .Busy}}pill-live{{else}}pill-muted{{end}}">{{if .FreeFlowActive}}畅饮中{{else if .Busy}}在用{{else}}空台{{end}}</span>
               </span>
-              <span class="spot-meta">{{if .Busy}}{{.Items}} 件 · {{.TotalText}}{{else}}点一下开单{{end}}</span>
+              <span class="spot-meta">{{if .FreeFlowActive}}{{.FreeFlowLabel}}{{if gt .Items 0}} · {{.Items}} 未记{{end}}{{else if .Busy}}{{.Items}} 件 · {{.TotalText}}{{else}}点一下开单{{end}}</span>
             </button>
           </form>
           {{end}}
@@ -777,12 +885,12 @@
           {{range .}}
           <form class="spot-form" method="post" action="/pos/open">
             <input type="hidden" name="spot" value="{{.Key}}">
-            <button class="spot{{if .Busy}} is-busy{{end}}" type="submit" aria-label="{{.Label}}，{{if .Busy}}在用，{{.Items}} 件，{{.TotalText}}{{else}}空台，点一下开单{{end}}">
+            <button class="spot{{if .Busy}} is-busy{{end}}{{if .FreeFlowActive}} is-freeflow{{end}}" type="submit" aria-label="{{.Label}}，{{if .FreeFlowActive}}{{.FreeFlowLabel}}{{else if .Busy}}在用，{{.Items}} 件，{{.TotalText}}{{else}}空台，点一下开单{{end}}">
               <span class="spot-top">
                 <span class="spot-name">{{.Label}}</span>
-                <span class="pill {{if .Busy}}pill-live{{else}}pill-muted{{end}}">{{if .Busy}}在用{{else}}空台{{end}}</span>
+                <span class="pill {{if .FreeFlowActive}}pill-ff{{else if .Busy}}pill-live{{else}}pill-muted{{end}}">{{if .FreeFlowActive}}畅饮中{{else if .Busy}}在用{{else}}空台{{end}}</span>
               </span>
-              <span class="spot-meta">{{if .Busy}}{{.Items}} 件 · {{.TotalText}}{{else}}点一下开单{{end}}</span>
+              <span class="spot-meta">{{if .FreeFlowActive}}{{.FreeFlowLabel}}{{if gt .Items 0}} · {{.Items}} 未记{{end}}{{else if .Busy}}{{.Items}} 件 · {{.TotalText}}{{else}}点一下开单{{end}}</span>
             </button>
           </form>
           {{end}}
@@ -822,6 +930,7 @@
         </div>
         <div class="tiles">
           {{range .PosBeers}}
+          {{$beer := .}}
           <form class="tile-form" data-search="{{.No}} {{.Label}} {{.Style}}" method="post" action="/pos/order/{{$.PosOrderID}}/add">
             <input type="hidden" name="kind" value="beer">
             <input type="hidden" name="ref" value="{{.KegID}}">
@@ -832,8 +941,9 @@
               <div class="cups">
                 {{if .Sold}}
                   {{range .Cups}}
-                  <button class="cup" type="submit" name="ml" value="{{.ML}}" {{if not $canAdd}}disabled{{end}} aria-label="{{.ML}} 毫升 {{.Price}}">
-                    <span class="cup-ml">{{.ML}}<i>ml</i></span><span class="cup-price">{{.Price}}</span>
+                  {{$ffCovered := false}}{{if $.Order}}{{if $.Order.FreeFlow}}{{$ffCovered = $beer.CoversFreeFlow $.Order.FreeFlow .Cents}}{{end}}{{end}}
+                  <button class="cup{{if $ffCovered}} is-freeflow{{end}}" type="submit" name="ml" value="{{.ML}}" {{if not $canAdd}}disabled{{end}} aria-label="{{.ML}} 毫升 {{.Price}}{{if $ffCovered}}，畅饮活动内 ¥0{{end}}">
+                    <span class="cup-ml">{{.ML}}<i>ml</i></span><span class="cup-price">{{.Price}}</span>{{if $ffCovered}}<span class="cup-ff">畅饮 ¥0</span>{{end}}
                   </button>
                   {{end}}
                 {{else}}
@@ -992,8 +1102,8 @@
     });
     if (filterInput) filterInput.addEventListener('input', applyFilter);
 
-    // P2-8：POS 结账、加单、改量与开台表单防重复提交，pageshow 时自动解锁。
-    const posSubmitSelector = '#pay-form, .tile-form, .spot-form, .spot-group form';
+    // P2-8：POS 结账、加单、改量、畅饮与开台表单防重复提交，pageshow 时自动解锁。
+    const posSubmitSelector = '#pay-form, .tile-form, .spot-form, .spot-group form, #freeflow-start-form, #freeflow-add-form, #freeflow-end-form';
     const unlockPosForms = () => {
       document.querySelectorAll('form[data-pos-busy]').forEach(f => {
         delete f.dataset.posBusy;
@@ -1007,6 +1117,7 @@
     window.addEventListener('pageshow', unlockPosForms);
     document.querySelectorAll(posSubmitSelector).forEach(f => {
       f.addEventListener('submit', ev => {
+        if (ev.defaultPrevented) return;
         if (f.dataset.posBusy === '1') {
           ev.preventDefault();
           return;

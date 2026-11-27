@@ -129,7 +129,7 @@
       <tbody>
       {{range .Items}}
         <tr>
-          <td class="wrap-cell"><strong>{{.Name}}</strong><div class="text-muted small">{{.KindText}}{{if gt .PassRedeemedQty 0}} · 月卡免 {{.PassRedeemedQty}} 杯{{end}}</div></td>
+          <td class="wrap-cell"><strong>{{.Name}}</strong><div class="text-muted small">{{.KindText}}{{if gt .PassRedeemedQty 0}} · 月卡免 {{.PassRedeemedQty}} 杯{{end}}{{if and .FreeFlowID (eq .Kind "beer")}} · 畅饮 ¥0{{end}}</div></td>
           <td class="text-muted">{{.Detail}}</td>
           <td class="num">{{.QtyText}}</td>
           <td class="num"><strong>{{.NetAmountText}}</strong>{{if gt .DiscountCents 0}} <small class="text-muted text-decoration-line-through">{{.AmountText}}</small>{{end}}</td>

@@ -23,15 +23,17 @@ import (
 // ---------- 台位 ----------
 
 type Spot struct {
-	Key     string // bar-1 / table-3 / temp-1
-	Kind    string // bar | table | temp
-	Label   string // 吧台 1 / 小桌 3 / 临时 1
-	OrderID int64
-	Items   int
-	Total   int
+	Key            string // bar-1 / table-3 / temp-1
+	Kind           string // bar | table | temp
+	Label          string // 吧台 1 / 小桌 3 / 临时 1
+	OrderID        int64
+	Items          int
+	Total          int
+	FreeFlowActive bool
+	FreeFlowLabel  string
 }
 
-func (s Spot) Busy() bool        { return s.Items > 0 }
+func (s Spot) Busy() bool        { return s.Items > 0 || s.FreeFlowActive }
 func (s Spot) TotalText() string { return platform.PriceText(s.Total) }
 
 func SpotLabel(key string) string {
@@ -169,10 +171,14 @@ func ListSpots(ctx context.Context, pool *pgxpool.Pool) ([]Spot, error) {
 	rows, err := pool.Query(ctx, `
 		select o.spot, o.id,
 		       coalesce(sum(i.qty) filter (where i.paid_at is null), 0)::int,
-		       coalesce(sum(i.unit_cents::bigint * i.qty::bigint) filter (where i.paid_at is null), 0)::bigint
-		from orders o left join order_items i on i.order_id = o.id
+		       coalesce(sum(i.unit_cents::bigint * i.qty::bigint) filter (where i.paid_at is null), 0)::bigint,
+		       ff.id is not null,
+		       coalesce(ff.rule_name || ' · ' || ff.headcount || '人', '')
+		from orders o
+		left join order_items i on i.order_id = o.id
+		left join order_free_flows ff on ff.order_id = o.id and ff.status = 'active'
 		where o.closed_at is null
-		group by o.spot, o.id`)
+		group by o.spot, o.id, ff.id, ff.rule_name, ff.headcount`)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +187,7 @@ func ListSpots(ctx context.Context, pool *pgxpool.Pool) ([]Spot, error) {
 	for rows.Next() {
 		var sp Spot
 		var total64 int64
-		if err := rows.Scan(&sp.Key, &sp.OrderID, &sp.Items, &total64); err != nil {
+		if err := rows.Scan(&sp.Key, &sp.OrderID, &sp.Items, &total64, &sp.FreeFlowActive, &sp.FreeFlowLabel); err != nil {
 			return nil, err
 		}
 		sp.Total = int(total64)
@@ -193,6 +199,7 @@ func ListSpots(ctx context.Context, pool *pgxpool.Pool) ([]Spot, error) {
 	for i, sp := range out {
 		if o, ok := open[sp.Key]; ok {
 			out[i].OrderID, out[i].Items, out[i].Total = o.OrderID, o.Items, o.Total
+			out[i].FreeFlowActive, out[i].FreeFlowLabel = o.FreeFlowActive, o.FreeFlowLabel
 		}
 	}
 	return out, nil
@@ -261,14 +268,16 @@ func EnsureOrder(ctx context.Context, pool *pgxpool.Pool, key string) (int64, er
 
 type OrderItem struct {
 	ID              int64
-	Kind            string // beer | retail
+	Kind            string // beer | retail | free_flow
 	Name            string
+	TapNo           string
 	UnitCents       int
 	Qty             int
 	ML              int
 	DiscountCents   int
 	PaidCents       *int
 	PassRedeemedQty int
+	FreeFlowID      *int64
 }
 
 func (i OrderItem) Amount() int { return i.UnitCents * i.Qty }
@@ -282,10 +291,14 @@ func (i OrderItem) AmountText() string    { return platform.PriceText(i.Amount()
 func (i OrderItem) NetAmountText() string { return platform.PriceText(i.NetAmount()) }
 func (i OrderItem) QtyText() string       { return fmt.Sprintf("×%d", i.Qty) }
 func (i OrderItem) Detail() string {
-	if i.Kind == "beer" && i.ML > 0 {
+	switch {
+	case i.Kind == "beer" && i.ML > 0:
 		return fmt.Sprintf("%dml/杯 · %s", i.ML, platform.PriceText(i.UnitCents))
+	case i.Kind == "free_flow":
+		return fmt.Sprintf("%s/人", platform.PriceText(i.UnitCents))
+	default:
+		return platform.PriceText(i.UnitCents)
 	}
-	return platform.PriceText(i.UnitCents)
 }
 
 type OrderView struct {
@@ -295,6 +308,7 @@ type OrderView struct {
 	Closed   bool
 	MemberID *int64
 	Member   *loyalty.MemberSnapshot
+	FreeFlow *loyalty.FreeFlowSession
 	Unpaid   []OrderItem
 	Paid     []OrderItem
 	Total    int
@@ -346,8 +360,18 @@ func LoadOrder(ctx context.Context, pool *pgxpool.Pool, id int64) (OrderView, er
 			o.Member = snap
 		}
 	}
-	rows, err := pool.Query(ctx, `select id, kind, name, unit_cents, qty, ml, paid_at is null, discount_cents, paid_cents, pass_redeemed_qty
-		from order_items where order_id=$1 order by id`, id)
+	ff, err := loyalty.LoadOrderActiveFreeFlow(ctx, pool, id, false)
+	if err != nil {
+		return o, err
+	}
+	o.FreeFlow = ff
+	rows, err := pool.Query(ctx, `select i.id, i.kind, i.name, i.unit_cents, i.qty, i.ml, i.paid_at is null,
+		i.discount_cents, i.paid_cents, i.pass_redeemed_qty,
+		coalesce(nullif(i.tap_no, ''), coalesce(b.no, '')), i.free_flow_id
+		from order_items i
+		left join kegs k on i.kind='beer' and k.id=i.ref_id
+		left join beers b on b.id=k.beer_id
+		where i.order_id=$1 order by i.id`, id)
 	if err != nil {
 		return o, err
 	}
@@ -356,7 +380,7 @@ func LoadOrder(ctx context.Context, pool *pgxpool.Pool, id int64) (OrderView, er
 		var it OrderItem
 		var unpaid bool
 		if err := rows.Scan(&it.ID, &it.Kind, &it.Name, &it.UnitCents, &it.Qty, &it.ML, &unpaid,
-			&it.DiscountCents, &it.PaidCents, &it.PassRedeemedQty); err != nil {
+			&it.DiscountCents, &it.PaidCents, &it.PassRedeemedQty, &it.TapNo, &it.FreeFlowID); err != nil {
 			return o, err
 		}
 		if unpaid {
@@ -412,7 +436,7 @@ func lockOpenOrder(ctx context.Context, tx pgx.Tx, orderID int64) (string, error
 	return spotKey, err
 }
 
-func upsertOrderItemTx(ctx context.Context, tx pgx.Tx, orderID int64, kind string, refID int64, name string, price, ml int) error {
+func upsertOrderItemTx(ctx context.Context, tx pgx.Tx, orderID int64, kind string, refID int64, name, tapNo string, price, ml int) error {
 	var existingQty int
 	err := tx.QueryRow(ctx, `select qty from order_items
 		where order_id=$1 and paid_at is null and kind=$2 and ref_id=$3 and unit_cents=$4 and ml=$5
@@ -421,16 +445,18 @@ func upsertOrderItemTx(ctx context.Context, tx pgx.Tx, orderID int64, kind strin
 		if existingQty >= maxOrderLineQty {
 			return platform.UserErr(fmt.Sprintf("单行数量最多 %d 份", maxOrderLineQty))
 		}
-		_, err := tx.Exec(ctx, `update order_items set qty = qty + 1
+		_, err := tx.Exec(ctx, `update order_items
+			set qty = qty + 1,
+			    tap_no = case when $6 <> '' then $6 else tap_no end
 			where order_id=$1 and paid_at is null and kind=$2 and ref_id=$3 and unit_cents=$4 and ml=$5`,
-			orderID, kind, refID, price, ml)
+			orderID, kind, refID, price, ml, tapNo)
 		return err
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	_, err = tx.Exec(ctx, `insert into order_items (order_id, kind, ref_id, name, unit_cents, ml)
-		values ($1, $2, $3, $4, $5, $6)`, orderID, kind, refID, name, price, ml)
+	_, err = tx.Exec(ctx, `insert into order_items (order_id, kind, ref_id, name, tap_no, unit_cents, ml)
+		values ($1, $2, $3, $4, $5, $6, $7)`, orderID, kind, refID, name, tapNo, price, ml)
 	return err
 }
 
@@ -447,7 +473,7 @@ func AddOrderItem(ctx context.Context, pool *pgxpool.Pool, orderID int64, kind s
 	if _, err := lockOpenOrder(ctx, tx, orderID); err != nil {
 		return err
 	}
-	if err := upsertOrderItemTx(ctx, tx, orderID, kind, refID, name, price, ml); err != nil {
+	if err := upsertOrderItemTx(ctx, tx, orderID, kind, refID, name, "", price, ml); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -463,17 +489,18 @@ func AddBeerOrderItem(ctx context.Context, pool *pgxpool.Pool, orderID, kegID in
 	if _, err := lockOpenOrder(ctx, tx, orderID); err != nil {
 		return err
 	}
-	var name string
+	var name, tapNo string
 	var price int
 	err = tx.QueryRow(ctx, `
 		select case when btrim(b.brewery) <> '' then btrim(b.brewery) || ' · ' || b.name else b.name end,
+			coalesce(b.no, ''),
 			case $2::int when 150 then coalesce(b.price_150, 0)
 				when 330 then coalesce(b.price_330, 0)
 				when 500 then coalesce(b.price_500, 0)
 				else 0 end
 		from kegs k join beers b on b.id = k.beer_id
 		where k.id=$1 and b.on_screen and k.tapped_at is not null and k.finished_at is null
-		for share of k, b`, kegID, ml).Scan(&name, &price)
+		for share of k, b`, kegID, ml).Scan(&name, &tapNo, &price)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return platform.UserErr("这桶酒不在售")
 	}
@@ -483,7 +510,7 @@ func AddBeerOrderItem(ctx context.Context, pool *pgxpool.Pool, orderID, kegID in
 	if price <= 0 {
 		return platform.UserErr("这桶酒没开这个杯型")
 	}
-	if err := upsertOrderItemTx(ctx, tx, orderID, "beer", kegID, name, price, ml); err != nil {
+	if err := upsertOrderItemTx(ctx, tx, orderID, "beer", kegID, name, tapNo, price, ml); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -513,7 +540,7 @@ func AddRetailOrderItem(ctx context.Context, pool *pgxpool.Pool, orderID, retail
 	if spec != "" {
 		name += " " + spec
 	}
-	if err := upsertOrderItemTx(ctx, tx, orderID, "retail", retailID, name, price, 0); err != nil {
+	if err := upsertOrderItemTx(ctx, tx, orderID, "retail", retailID, name, "", price, 0); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -540,10 +567,11 @@ func LessOrderItem(ctx context.Context, pool *pgxpool.Pool, orderID, itemID int6
 			return err
 		}
 		if delCt.RowsAffected() > 0 {
-			// 若订单已有结账记录且删完最后一条未付明细，则自动关闭账单避免永远滞留「部分结 · 待付 ¥0」。
+			// 若订单已有结账记录且删完最后一条未付明细，则自动关闭账单避免永远滞留「部分结 · 待付 ¥0」；进行中畅饮单保持开启。
 			if _, err := tx.Exec(ctx, `update orders set closed_at = now()
 				where id=$1 and closed_at is null
 				  and not exists (select 1 from order_items where order_id=$1 and paid_at is null)
+				  and not exists (select 1 from order_free_flows where order_id=$1 and status='active')
 				  and (exists (select 1 from payments where order_id=$1)
 				       or exists (select 1 from order_items where order_id=$1 and paid_at is not null))`, orderID); err != nil {
 				return err
@@ -610,29 +638,30 @@ func MoreOrderItem(ctx context.Context, pool *pgxpool.Pool, orderID, itemID int6
 // ---------- 结账 ----------
 
 type Payment struct {
-	ID                  int64
-	OrderID             int64
-	Label               string
-	Amount              int
-	GrossCents          int
-	DiscountCents       int
-	PassDiscountCents   int
-	MemberDiscountCents int
-	ManualDiscountCents int
-	PointsDiscountCents int
-	BalancePaidCents    int
-	ExternalPaidCents   int
-	Items               int
-	Method              string
-	DiscountLabel       string
-	DiscountNote        string
-	MemberID            *int64
-	MemberName          string
-	MemberPhone         string
-	MemberBalanceAfter  *int
-	PointsSpent         int
-	PointsEarned        int
-	PassCupsUsed        int
+	ID                    int64
+	OrderID               int64
+	Label                 string
+	Amount                int
+	GrossCents            int
+	DiscountCents         int
+	FreeFlowDiscountCents int
+	PassDiscountCents     int
+	MemberDiscountCents   int
+	ManualDiscountCents   int
+	PointsDiscountCents   int
+	BalancePaidCents      int
+	ExternalPaidCents     int
+	Items                 int
+	Method                string
+	DiscountLabel         string
+	DiscountNote          string
+	MemberID              *int64
+	MemberName            string
+	MemberPhone           string
+	MemberBalanceAfter    *int
+	PointsSpent           int
+	PointsEarned          int
+	PassCupsUsed          int
 }
 
 func (p Payment) AmountText() string { return platform.PriceText(p.Amount) }
@@ -666,6 +695,8 @@ func PayMethodLabel(m string) string {
 		return "会员储值"
 	case "pass":
 		return "月卡抵扣"
+	case "free_flow":
+		return "畅饮记账"
 	case "comp":
 		return "免单"
 	case "other":
@@ -694,35 +725,38 @@ type PayOptions struct {
 
 // PayResult 是结账事务提交后的完整摘要，供小票打印扩展与领域事件广播使用。
 type PayResult struct {
-	PaymentID           int64
-	OrderID             int64
-	Spot                string
-	SpotLabel           string
-	GrossCents          int
-	DiscountCents       int
-	AmountCents         int
-	PassDiscountCents   int
-	MemberDiscountCents int
-	ManualDiscountCents int
-	PointsDiscountCents int
-	BalancePaidCents    int
-	ExternalPaidCents   int
-	DiscountLabel       string
-	MemberID            *int64
-	MemberName          string
-	MemberPhone         string
-	MemberPassID        *int64
-	PassCupsUsed        int
-	PointsSpent         int
-	PointsEarned        int
-	ItemsCount          int
-	Closed              bool
-	Method              string
-	SkippedCount        int
-	OverSoldCount       int
-	Replayed            bool
-	Lines               []ReceiptLine
-	LowStock            []inventory.LowStockItem
+	PaymentID             int64
+	OrderID               int64
+	Spot                  string
+	SpotLabel             string
+	GrossCents            int
+	DiscountCents         int
+	AmountCents           int
+	FreeFlowDiscountCents int
+	FreeFlowCups          int
+	FreeFlowID            *int64
+	PassDiscountCents     int
+	MemberDiscountCents   int
+	ManualDiscountCents   int
+	PointsDiscountCents   int
+	BalancePaidCents      int
+	ExternalPaidCents     int
+	DiscountLabel         string
+	MemberID              *int64
+	MemberName            string
+	MemberPhone           string
+	MemberPassID          *int64
+	PassCupsUsed          int
+	PointsSpent           int
+	PointsEarned          int
+	ItemsCount            int
+	Closed                bool
+	Method                string
+	SkippedCount          int
+	OverSoldCount         int
+	Replayed              bool
+	Lines                 []ReceiptLine
+	LowStock              []inventory.LowStockItem
 }
 
 func normalizePayMethod(m string) string {
@@ -737,12 +771,24 @@ func normalizePayMethod(m string) string {
 		return "balance"
 	case "pass":
 		return "pass"
+	case "free_flow":
+		return "free_flow"
 	case "comp":
 		return "comp"
 	case "other":
 		return "other"
 	default:
 		return "qr"
+	}
+}
+
+func validateExternalPayMethod(raw string) (string, error) {
+	m := normalizePayMethod(raw)
+	switch m {
+	case "qr", "cash", "card", "other":
+		return m, nil
+	default:
+		return "", platform.UserErr("畅饮费用仅支持扫码、现金、刷卡或其他方式收取，暂不支持储值/月卡/免单")
 	}
 }
 
@@ -791,17 +837,20 @@ func PreviewCheckout(ctx context.Context, pool *pgxpool.Pool, orderID int64, ids
 		return loyalty.PricingResult{}, nil, platform.UserErr("这张单已经结了")
 	}
 
-	rows, err := tx.Query(ctx, `select id, kind, name, unit_cents, qty, ml
-		from order_items
-		where order_id=$1 and paid_at is null and id = any($2::bigint[])
-		order by id`, orderID, uniqIDs)
+	rows, err := tx.Query(ctx, `select i.id, i.kind, i.name, i.unit_cents, i.qty, i.ml,
+		coalesce(nullif(i.tap_no, ''), coalesce(b.no, ''))
+		from order_items i
+		left join kegs k on i.kind='beer' and k.id=i.ref_id
+		left join beers b on b.id=k.beer_id
+		where i.order_id=$1 and i.paid_at is null and i.id = any($2::bigint[])
+		order by i.id`, orderID, uniqIDs)
 	if err != nil {
 		return loyalty.PricingResult{}, nil, err
 	}
 	var lineInputs []loyalty.OrderLineInput
 	for rows.Next() {
 		var l loyalty.OrderLineInput
-		if err := rows.Scan(&l.ItemID, &l.Kind, &l.Name, &l.UnitCents, &l.Qty, &l.ML); err != nil {
+		if err := rows.Scan(&l.ItemID, &l.Kind, &l.Name, &l.UnitCents, &l.Qty, &l.ML, &l.TapNo); err != nil {
 			rows.Close()
 			return loyalty.PricingResult{}, nil, err
 		}
@@ -813,6 +862,11 @@ func PreviewCheckout(ctx context.Context, pool *pgxpool.Pool, orderID int64, ids
 	}
 	if len(lineInputs) == 0 {
 		return loyalty.PricingResult{}, nil, platform.UserErr("这些商品已经结过账了")
+	}
+
+	activeFF, err := loyalty.LoadOrderActiveFreeFlow(ctx, tx, orderID, false)
+	if err != nil {
+		return loyalty.PricingResult{}, nil, err
 	}
 
 	var effMemberID int64
@@ -853,6 +907,7 @@ func PreviewCheckout(ctx context.Context, pool *pgxpool.Pool, orderID int64, ids
 	res, err := loyalty.CalculateCheckout(loyalty.PricingRequest{
 		Lines:             lineInputs,
 		Member:            memberSnap,
+		ActiveFreeFlow:    activeFF,
 		UsePass:           opts.UsePass,
 		PassCupsRequested: opts.PassCupsRequested,
 		Rule:              rule,
@@ -880,8 +935,8 @@ func PayItemsWithGateway(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 	return PayItemsWithOptions(ctx, pool, gw, orderID, ids, PayOptions{})
 }
 
-// PayItemsWithOptions 支持幂等键、会员/月卡/折扣/积分/储值分账、应收金额校验与全局确定性加锁，消除死锁与重复收款。
-// 全局行锁顺序：orders -> order_items(ASC) -> members -> member_passes -> kegs(ASC) -> retail_items(ASC)。
+// PayItemsWithOptions 支持幂等键、畅饮记账、会员/月卡/折扣/积分/储值分账、应收金额校验与全局确定性加锁，消除死锁与重复收款。
+// 全局行锁顺序：orders -> order_items(ASC) -> order_free_flows -> members -> member_passes -> kegs(ASC) -> retail_items(ASC)。
 func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGateway, orderID int64, ids []int64, opts PayOptions) (PayResult, error) {
 	uniqIDs := uniqPositiveIDs(ids)
 	if len(uniqIDs) == 0 {
@@ -923,15 +978,18 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 		existing.Closed = closedAt != nil
 		existing.Replayed = true
 		err := tx.QueryRow(ctx, `select id, amount_cents, coalesce(gross_cents, amount_cents), discount_cents,
+			free_flow_id, free_flow_discount_cents,
 			pass_discount_cents, member_discount_cents, manual_discount_cents, points_discount_cents,
 			balance_paid_cents, coalesce(external_paid_cents, amount_cents), discount_label,
-			member_id, member_pass_id, points_spent, points_earned, items_count, method
+			member_id, member_pass_id, points_spent, points_earned, items_count, method,
+			coalesce((select sum(qty)::int from order_items where payment_id=payments.id and free_flow_id is not null), 0)
 			from payments where order_id=$1 and idempotency_key=$2`, orderID, idemKey).
 			Scan(&existing.PaymentID, &existing.AmountCents, &existing.GrossCents, &existing.DiscountCents,
+				&existing.FreeFlowID, &existing.FreeFlowDiscountCents,
 				&existing.PassDiscountCents, &existing.MemberDiscountCents, &existing.ManualDiscountCents, &existing.PointsDiscountCents,
 				&existing.BalancePaidCents, &existing.ExternalPaidCents, &existing.DiscountLabel,
 				&existing.MemberID, &existing.MemberPassID, &existing.PointsSpent, &existing.PointsEarned,
-				&existing.ItemsCount, &existing.Method)
+				&existing.ItemsCount, &existing.Method, &existing.FreeFlowCups)
 		if err == nil {
 			var hasSelectedUnpaid bool
 			if uerr := tx.QueryRow(ctx, `select exists(
@@ -955,24 +1013,27 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 		return PayResult{}, platform.UserErr("这张单已经结了")
 	}
 
-	rows, err := tx.Query(ctx, `select i.id, i.kind, i.ref_id, i.name, i.unit_cents, i.qty, i.ml, i.added_at
+	rows, err := tx.Query(ctx, `select i.id, i.kind, i.ref_id, i.name, i.unit_cents, i.qty, i.ml, i.added_at,
+		coalesce(nullif(i.tap_no, ''), coalesce(b.no, ''))
 		from order_items i
+		left join kegs k on i.kind='beer' and k.id=i.ref_id
+		left join beers b on b.id=k.beer_id
 		where i.order_id=$1 and i.paid_at is null and i.id = any($2::bigint[])
 		order by i.id
-		for update`, orderID, uniqIDs)
+		for update of i`, orderID, uniqIDs)
 	if err != nil {
 		return PayResult{}, err
 	}
 	type line struct {
-		id, refID     int64
-		kind, name    string
-		unit, qty, ml int
-		addedAt       time.Time
+		id, refID         int64
+		kind, name, tapNo string
+		unit, qty, ml     int
+		addedAt           time.Time
 	}
 	var lines []line
 	for rows.Next() {
 		var l line
-		if err := rows.Scan(&l.id, &l.kind, &l.refID, &l.name, &l.unit, &l.qty, &l.ml, &l.addedAt); err != nil {
+		if err := rows.Scan(&l.id, &l.kind, &l.refID, &l.name, &l.unit, &l.qty, &l.ml, &l.addedAt, &l.tapNo); err != nil {
 			rows.Close()
 			return PayResult{}, err
 		}
@@ -989,6 +1050,12 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 	var skippedCount int
 	if err := tx.QueryRow(ctx, `select count(*)::int from order_items
 		where order_id=$1 and paid_at is not null and id = any($2::bigint[])`, orderID, uniqIDs).Scan(&skippedCount); err != nil {
+		return PayResult{}, err
+	}
+
+	// 锁住当前订单生效中的畅饮会话（在 order_items 之后、members 之前）。
+	activeFF, err := loyalty.LoadOrderActiveFreeFlow(ctx, tx, orderID, true)
+	if err != nil {
 		return PayResult{}, err
 	}
 
@@ -1034,6 +1101,7 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 			ItemID:    l.id,
 			Kind:      l.kind,
 			Name:      l.name,
+			TapNo:     l.tapNo,
 			UnitCents: l.unit,
 			Qty:       l.qty,
 			ML:        l.ml,
@@ -1042,6 +1110,7 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 	pricing, err := loyalty.CalculateCheckout(loyalty.PricingRequest{
 		Lines:             lineInputs,
 		Member:            memberSnap,
+		ActiveFreeFlow:    activeFF,
 		UsePass:           opts.UsePass,
 		PassCupsRequested: opts.PassCupsRequested,
 		Rule:              rule,
@@ -1060,9 +1129,11 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 		return PayResult{}, platform.UserErr("账单金额已变动，请刷新核对后再收款")
 	}
 
-	// 若 0 元全免或全额储值扣款，自动修正更准确的支付渠道标记（不强改用户选定的现金/扫码/刷卡除非本来就是 0 元月卡/免单）
+	// 若 0 元全免或全额储值扣款，自动修正更准确的支付渠道标记（不强改用户选定的现金/扫码/刷卡除非本来就是 0 元畅饮/月卡/免单）
 	if pricing.AmountCents == 0 && method == "qr" {
-		if pricing.PassCupsUsed > 0 && pricing.ManualDiscountCents == 0 {
+		if pricing.FreeFlowCups > 0 && pricing.PassCupsUsed == 0 && pricing.ManualDiscountCents == 0 {
+			method = "free_flow"
+		} else if pricing.PassCupsUsed > 0 && pricing.ManualDiscountCents == 0 {
 			method = "pass"
 		} else if rule != nil && rule.Kind == "comp" {
 			method = "comp"
@@ -1074,6 +1145,7 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 	lineDiscs := make([]int, 0, len(lines))
 	linePaids := make([]int, 0, len(lines))
 	linePassQtys := make([]int, 0, len(lines))
+	lineFreeFlowIDs := make([]int64, 0, len(lines))
 	receiptLines := make([]ReceiptLine, 0, len(lines))
 	var retail []inventory.SaleLine
 	kegLockMap := make(map[int64]bool)
@@ -1101,6 +1173,11 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 		lineDiscs = append(lineDiscs, lp.DiscountCents)
 		linePaids = append(linePaids, lp.PaidCents)
 		linePassQtys = append(linePassQtys, lp.PassRedeemedQty)
+		var ffIDForLine int64
+		if lp.FreeFlowCovered && pricing.FreeFlowID != nil {
+			ffIDForLine = *pricing.FreeFlowID
+		}
+		lineFreeFlowIDs = append(lineFreeFlowIDs, ffIDForLine)
 		receiptLines = append(receiptLines, ReceiptLine{
 			Name:      l.name,
 			Kind:      l.kind,
@@ -1178,16 +1255,17 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 	var payID int64
 	if err := tx.QueryRow(ctx, `insert into payments
 		(order_id, amount_cents, items_count, actor, method, provider, reference, idempotency_key,
-		 member_id, gross_cents, discount_cents, pass_discount_cents, member_discount_cents,
-		 manual_discount_cents, points_discount_cents, balance_paid_cents, external_paid_cents,
-		 discount_rule_id, discount_label, discount_note, member_pass_id, points_spent, points_earned)
-		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+		 member_id, gross_cents, discount_cents, free_flow_id, free_flow_discount_cents,
+		 pass_discount_cents, member_discount_cents, manual_discount_cents, points_discount_cents,
+		 balance_paid_cents, external_paid_cents, discount_rule_id, discount_label, discount_note,
+		 member_pass_id, points_spent, points_earned)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
 		returning id`,
 		orderID, pricing.AmountCents, count, actor, method, provider, strings.TrimSpace(gwRes.Reference), idemPtr,
-		effMemberPtr, pricing.GrossCents, pricing.DiscountCents, pricing.PassDiscountCents, pricing.MemberDiscountCents,
-		pricing.ManualDiscountCents, pricing.PointsDiscountCents, pricing.BalancePaidCents, pricing.ExternalPaidCents,
-		pricing.DiscountRuleID, pricing.DiscountLabel, pricing.DiscountNote, pricing.MemberPassID,
-		pricing.PointsSpent, pricing.PointsEarned).Scan(&payID); err != nil {
+		effMemberPtr, pricing.GrossCents, pricing.DiscountCents, pricing.FreeFlowID, pricing.FreeFlowDiscountCents,
+		pricing.PassDiscountCents, pricing.MemberDiscountCents, pricing.ManualDiscountCents, pricing.PointsDiscountCents,
+		pricing.BalancePaidCents, pricing.ExternalPaidCents, pricing.DiscountRuleID, pricing.DiscountLabel, pricing.DiscountNote,
+		pricing.MemberPassID, pricing.PointsSpent, pricing.PointsEarned).Scan(&payID); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return PayResult{}, platform.UserErr("这笔支付已提交，请勿重复操作")
@@ -1221,15 +1299,18 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 
 	if _, err := tx.Exec(ctx, `update order_items oi
 		set paid_at = now(), payment_id = $2,
-		    discount_cents = v.disc, paid_cents = v.paid, pass_redeemed_qty = v.pass_qty
-		from unnest($3::bigint[], $4::int[], $5::int[], $6::int[]) as v(id, disc, paid, pass_qty)
+		    discount_cents = v.disc, paid_cents = v.paid, pass_redeemed_qty = v.pass_qty,
+		    free_flow_id = nullif(v.ff_id, 0)
+		from unnest($3::bigint[], $4::int[], $5::int[], $6::int[], $7::bigint[]) as v(id, disc, paid, pass_qty, ff_id)
 		where oi.id = v.id and oi.order_id = $1 and oi.paid_at is null`,
-		orderID, payID, lineIDs, lineDiscs, linePaids, linePassQtys); err != nil {
+		orderID, payID, lineIDs, lineDiscs, linePaids, linePassQtys, lineFreeFlowIDs); err != nil {
 		return PayResult{}, err
 	}
 
 	ct, err := tx.Exec(ctx, `update orders set closed_at = now()
-		where id=$1 and not exists (select 1 from order_items where order_id=$1 and paid_at is null)`, orderID)
+		where id=$1
+		  and not exists (select 1 from order_items where order_id=$1 and paid_at is null)
+		  and not exists (select 1 from order_free_flows where order_id=$1 and status = 'active')`, orderID)
 	if err != nil {
 		return PayResult{}, err
 	}
@@ -1237,35 +1318,457 @@ func PayItemsWithOptions(ctx context.Context, pool *pgxpool.Pool, gw PaymentGate
 		return PayResult{}, err
 	}
 	return PayResult{
-		PaymentID:           payID,
-		OrderID:             orderID,
-		Spot:                spotKey,
-		SpotLabel:           spotLbl,
-		GrossCents:          pricing.GrossCents,
-		DiscountCents:       pricing.DiscountCents,
-		AmountCents:         pricing.AmountCents,
-		PassDiscountCents:   pricing.PassDiscountCents,
-		MemberDiscountCents: pricing.MemberDiscountCents,
-		ManualDiscountCents: pricing.ManualDiscountCents,
-		PointsDiscountCents: pricing.PointsDiscountCents,
-		BalancePaidCents:    pricing.BalancePaidCents,
-		ExternalPaidCents:   pricing.ExternalPaidCents,
-		DiscountLabel:       pricing.DiscountLabel,
-		MemberID:            effMemberPtr,
-		MemberName:          memberName,
-		MemberPhone:         memberPhone,
-		MemberPassID:        pricing.MemberPassID,
-		PassCupsUsed:        pricing.PassCupsUsed,
-		PointsSpent:         pricing.PointsSpent,
-		PointsEarned:        pricing.PointsEarned,
-		ItemsCount:          count,
-		Closed:              ct.RowsAffected() > 0,
-		Method:              method,
-		SkippedCount:        skippedCount,
-		OverSoldCount:       overSoldCount,
-		Lines:               receiptLines,
-		LowStock:            lowStock,
+		PaymentID:             payID,
+		OrderID:               orderID,
+		Spot:                  spotKey,
+		SpotLabel:             spotLbl,
+		GrossCents:            pricing.GrossCents,
+		DiscountCents:         pricing.DiscountCents,
+		AmountCents:           pricing.AmountCents,
+		FreeFlowDiscountCents: pricing.FreeFlowDiscountCents,
+		FreeFlowCups:          pricing.FreeFlowCups,
+		FreeFlowID:            pricing.FreeFlowID,
+		PassDiscountCents:     pricing.PassDiscountCents,
+		MemberDiscountCents:   pricing.MemberDiscountCents,
+		ManualDiscountCents:   pricing.ManualDiscountCents,
+		PointsDiscountCents:   pricing.PointsDiscountCents,
+		BalancePaidCents:      pricing.BalancePaidCents,
+		ExternalPaidCents:     pricing.ExternalPaidCents,
+		DiscountLabel:         pricing.DiscountLabel,
+		MemberID:              effMemberPtr,
+		MemberName:            memberName,
+		MemberPhone:           memberPhone,
+		MemberPassID:          pricing.MemberPassID,
+		PassCupsUsed:          pricing.PassCupsUsed,
+		PointsSpent:           pricing.PointsSpent,
+		PointsEarned:          pricing.PointsEarned,
+		ItemsCount:            count,
+		Closed:                ct.RowsAffected() > 0,
+		Method:                method,
+		SkippedCount:          skippedCount,
+		OverSoldCount:         overSoldCount,
+		Lines:                 receiptLines,
+		LowStock:              lowStock,
 	}, nil
+}
+
+type freeFlowChargeParams struct {
+	orderID        int64
+	spotKey        string
+	spotLbl        string
+	ffID           int64
+	ruleID         *int64
+	itemName       string
+	unitPriceCents int
+	count          int
+	feeCents       int
+	method         string
+	discountLabel  string
+	note           string
+	idemKey        string
+	gw             PaymentGateway
+}
+
+func settleAndInsertFreeFlowChargeTx(ctx context.Context, tx pgx.Tx, p freeFlowChargeParams) (PayResult, error) {
+	actor := platform.OperationActor(ctx)
+	gwRes, err := p.gw.Settle(ctx, PaymentRequest{
+		OrderID:           p.orderID,
+		SpotLabel:         p.spotLbl,
+		GrossCents:        p.feeCents,
+		AmountCents:       p.feeCents,
+		ExternalPaidCents: p.feeCents,
+		ItemsCount:        p.count,
+		Actor:             actor,
+		Method:            p.method,
+		IdempotencyKey:    p.idemKey,
+		DiscountLabel:     p.discountLabel,
+	})
+	if err != nil {
+		return PayResult{}, err
+	}
+	provider := strings.TrimSpace(gwRes.Provider)
+	if provider == "" {
+		provider = p.gw.Name()
+	}
+	var idemPtr *string
+	if p.idemKey != "" {
+		idemPtr = &p.idemKey
+	}
+
+	var payID int64
+	if err := tx.QueryRow(ctx, `insert into payments
+		(order_id, amount_cents, items_count, actor, method, provider, reference, idempotency_key,
+		 gross_cents, external_paid_cents, discount_rule_id, discount_label, discount_note, free_flow_id)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+		returning id`,
+		p.orderID, p.feeCents, p.count, actor, p.method, provider, strings.TrimSpace(gwRes.Reference), idemPtr,
+		p.feeCents, p.feeCents, p.ruleID, p.discountLabel, p.note, p.ffID).Scan(&payID); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return PayResult{}, platform.UserErr("这笔畅饮收款已提交，请勿重复操作")
+		}
+		return PayResult{}, err
+	}
+
+	if _, err := tx.Exec(ctx, `insert into order_items
+		(order_id, kind, ref_id, name, unit_cents, ml, qty, paid_at, payment_id, paid_cents, free_flow_id)
+		values ($1, 'free_flow', $2, $3, $4, 0, $5, now(), $6, $7, $2)`,
+		p.orderID, p.ffID, p.itemName, p.unitPriceCents, p.count, payID, p.feeCents); err != nil {
+		return PayResult{}, err
+	}
+
+	ffIDCopy := p.ffID
+	return PayResult{
+		PaymentID:         payID,
+		OrderID:           p.orderID,
+		Spot:              p.spotKey,
+		SpotLabel:         p.spotLbl,
+		GrossCents:        p.feeCents,
+		AmountCents:       p.feeCents,
+		ExternalPaidCents: p.feeCents,
+		FreeFlowID:        &ffIDCopy,
+		DiscountLabel:     p.discountLabel,
+		ItemsCount:        p.count,
+		Closed:            false,
+		Method:            p.method,
+		Lines: []ReceiptLine{{
+			Name:      p.itemName,
+			Kind:      "free_flow",
+			Qty:       p.count,
+			UnitCents: p.unitPriceCents,
+		}},
+	}, nil
+}
+
+// StartOrderFreeFlow 为未结台位先收费开通畅饮活动（记入实收与已付明细，但保持台位不关单以供后续出酒记账）。
+func StartOrderFreeFlow(ctx context.Context, pool *pgxpool.Pool, gw PaymentGateway, orderID, ruleID int64, headcount int, method, note, idemKey, actorRole string) (PayResult, error) {
+	if ruleID <= 0 {
+		return PayResult{}, platform.UserErr("先选择一个畅饮活动")
+	}
+	if headcount < 1 || headcount > 50 {
+		return PayResult{}, platform.UserErr("畅饮人数需在 1–50 人之间")
+	}
+	payMethod, err := validateExternalPayMethod(method)
+	if err != nil {
+		return PayResult{}, err
+	}
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > 200 {
+		return PayResult{}, platform.UserErr("备注过长（最多 200 字）")
+	}
+	idemKey = strings.TrimSpace(idemKey)
+	if len(idemKey) > 128 {
+		idemKey = idemKey[:128]
+	}
+	if gw == nil {
+		gw = ManualGateway{}
+	}
+	role := strings.TrimSpace(actorRole)
+	if role == "" {
+		role = platform.ActorRole(ctx)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return PayResult{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var spotKey string
+	var closedAt *time.Time
+	err = tx.QueryRow(ctx, `select spot, closed_at from orders where id=$1 for update`, orderID).Scan(&spotKey, &closedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PayResult{}, platform.UserErr("找不到这张账单")
+	}
+	if err != nil {
+		return PayResult{}, err
+	}
+	spotLbl := SpotLabel(spotKey)
+
+	if idemKey != "" {
+		var existing PayResult
+		existing.OrderID = orderID
+		existing.Spot = spotKey
+		existing.SpotLabel = spotLbl
+		existing.Closed = closedAt != nil
+		existing.Replayed = true
+		err := tx.QueryRow(ctx, `select id, amount_cents, coalesce(gross_cents, amount_cents),
+			coalesce(external_paid_cents, amount_cents), free_flow_id, discount_label, items_count, method
+			from payments where order_id=$1 and idempotency_key=$2`, orderID, idemKey).
+			Scan(&existing.PaymentID, &existing.AmountCents, &existing.GrossCents,
+				&existing.ExternalPaidCents, &existing.FreeFlowID, &existing.DiscountLabel,
+				&existing.ItemsCount, &existing.Method)
+		if err == nil {
+			if err := tx.Commit(ctx); err != nil {
+				return PayResult{}, err
+			}
+			return existing, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return PayResult{}, err
+		}
+	}
+	if closedAt != nil {
+		return PayResult{}, platform.UserErr("这张单已经结清，不能再开通畅饮")
+	}
+
+	existingFF, err := loyalty.LoadOrderActiveFreeFlow(ctx, tx, orderID, true)
+	if err != nil {
+		return PayResult{}, err
+	}
+	if existingFF != nil {
+		return PayResult{}, platform.UserErr("当前台位已有生效中的畅饮活动，如需加人请用「追加人数」")
+	}
+
+	rule, err := loyalty.GetDiscountRule(ctx, tx, ruleID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PayResult{}, platform.UserErr("找不到所选的畅饮方案")
+	}
+	if err != nil {
+		return PayResult{}, err
+	}
+	if !rule.Active || rule.Kind != "free_flow" || rule.FixedCents <= 0 {
+		return PayResult{}, platform.UserErr("所选方案不是有效畅饮活动")
+	}
+	if !rule.AllowStaff && !loyalty.CanCustomDiscount(role) {
+		return PayResult{}, platform.UserErr("当前账号无权开通「" + rule.Name + "」，请联系店长或 BOSS")
+	}
+
+	feeCents := rule.FixedCents * headcount
+	actor := platform.OperationActor(ctx)
+	var ffID int64
+	if err := tx.QueryRow(ctx, `insert into order_free_flows
+		(order_id, discount_rule_id, rule_name, unit_price_cents, headcount, total_paid_cents,
+		 allowed_taps, max_unit_cents, status, actor, note)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,'active',$9,$10)
+		returning id`,
+		orderID, rule.ID, rule.Name, rule.FixedCents, headcount, feeCents,
+		rule.AllowedTaps, rule.MaxUnitCents, actor, note).Scan(&ffID); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return PayResult{}, platform.UserErr("当前台位已有生效中的畅饮活动")
+		}
+		return PayResult{}, err
+	}
+
+	res, err := settleAndInsertFreeFlowChargeTx(ctx, tx, freeFlowChargeParams{
+		orderID:        orderID,
+		spotKey:        spotKey,
+		spotLbl:        spotLbl,
+		ffID:           ffID,
+		ruleID:         &rule.ID,
+		itemName:       rule.Name,
+		unitPriceCents: rule.FixedCents,
+		count:          headcount,
+		feeCents:       feeCents,
+		method:         payMethod,
+		discountLabel:  fmt.Sprintf("畅饮 · %s (%d人)", rule.Name, headcount),
+		note:           note,
+		idemKey:        idemKey,
+		gw:             gw,
+	})
+	if err != nil {
+		return PayResult{}, err
+	}
+
+	detail := fmt.Sprintf("开通「%s」· %d人 × %s = %s (%s · %s)",
+		rule.Name, headcount, platform.PriceText(rule.FixedCents), platform.PriceText(feeCents),
+		PayMethodLabel(payMethod), rule.FreeFlowRestrictionText())
+	if note != "" {
+		detail += " · " + note
+	}
+	if err := platform.LogOperation(ctx, tx, platform.OpFreeFlowStart, spotLbl, detail); err != nil {
+		return PayResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return PayResult{}, err
+	}
+	return res, nil
+}
+
+// AddOrderFreeFlowHeadcount 为进行中的畅饮台位追加人数并先收取补差费用。
+func AddOrderFreeFlowHeadcount(ctx context.Context, pool *pgxpool.Pool, gw PaymentGateway, orderID int64, addCount int, method, note, idemKey, actorRole string) (PayResult, error) {
+	if addCount < 1 || addCount > 50 {
+		return PayResult{}, platform.UserErr("追加人数需在 1–50 人之间")
+	}
+	payMethod, err := validateExternalPayMethod(method)
+	if err != nil {
+		return PayResult{}, err
+	}
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > 200 {
+		return PayResult{}, platform.UserErr("备注过长（最多 200 字）")
+	}
+	idemKey = strings.TrimSpace(idemKey)
+	if len(idemKey) > 128 {
+		idemKey = idemKey[:128]
+	}
+	if gw == nil {
+		gw = ManualGateway{}
+	}
+	role := strings.TrimSpace(actorRole)
+	if role == "" {
+		role = platform.ActorRole(ctx)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return PayResult{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var spotKey string
+	var closedAt *time.Time
+	err = tx.QueryRow(ctx, `select spot, closed_at from orders where id=$1 for update`, orderID).Scan(&spotKey, &closedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PayResult{}, platform.UserErr("找不到这张账单")
+	}
+	if err != nil {
+		return PayResult{}, err
+	}
+	spotLbl := SpotLabel(spotKey)
+
+	if idemKey != "" {
+		var existing PayResult
+		existing.OrderID = orderID
+		existing.Spot = spotKey
+		existing.SpotLabel = spotLbl
+		existing.Closed = closedAt != nil
+		existing.Replayed = true
+		err := tx.QueryRow(ctx, `select id, amount_cents, coalesce(gross_cents, amount_cents),
+			coalesce(external_paid_cents, amount_cents), free_flow_id, discount_label, items_count, method
+			from payments where order_id=$1 and idempotency_key=$2`, orderID, idemKey).
+			Scan(&existing.PaymentID, &existing.AmountCents, &existing.GrossCents,
+				&existing.ExternalPaidCents, &existing.FreeFlowID, &existing.DiscountLabel,
+				&existing.ItemsCount, &existing.Method)
+		if err == nil {
+			if err := tx.Commit(ctx); err != nil {
+				return PayResult{}, err
+			}
+			return existing, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return PayResult{}, err
+		}
+	}
+	if closedAt != nil {
+		return PayResult{}, platform.UserErr("这张单已经结清")
+	}
+
+	ff, err := loyalty.LoadOrderActiveFreeFlow(ctx, tx, orderID, true)
+	if err != nil {
+		return PayResult{}, err
+	}
+	if ff == nil {
+		return PayResult{}, platform.UserErr("当前台位未开通畅饮")
+	}
+	if ff.DiscountRuleID != nil {
+		if r, rerr := loyalty.GetDiscountRule(ctx, tx, *ff.DiscountRuleID); rerr == nil {
+			if !r.AllowStaff && !loyalty.CanCustomDiscount(role) {
+				return PayResult{}, platform.UserErr("当前账号无权操作「" + ff.RuleName + "」追加人数，请联系店长或 BOSS")
+			}
+		}
+	}
+	if ff.Headcount+addCount > 100 {
+		return PayResult{}, platform.UserErr("单桌畅饮总人数最多 100 人")
+	}
+
+	addFee := ff.UnitPriceCents * addCount
+	if _, err := tx.Exec(ctx, `update order_free_flows
+		set headcount = headcount + $2, total_paid_cents = total_paid_cents + $3
+		where id=$1`, ff.ID, addCount, addFee); err != nil {
+		return PayResult{}, err
+	}
+
+	res, err := settleAndInsertFreeFlowChargeTx(ctx, tx, freeFlowChargeParams{
+		orderID:        orderID,
+		spotKey:        spotKey,
+		spotLbl:        spotLbl,
+		ffID:           ff.ID,
+		ruleID:         ff.DiscountRuleID,
+		itemName:       ff.RuleName + "（追加人数）",
+		unitPriceCents: ff.UnitPriceCents,
+		count:          addCount,
+		feeCents:       addFee,
+		method:         payMethod,
+		discountLabel:  fmt.Sprintf("畅饮追加 · %s (+%d人)", ff.RuleName, addCount),
+		note:           note,
+		idemKey:        idemKey,
+		gw:             gw,
+	})
+	if err != nil {
+		return PayResult{}, err
+	}
+
+	detail := fmt.Sprintf("追加「%s」+%d人（共 %d人）· 补收 %s (%s)",
+		ff.RuleName, addCount, ff.Headcount+addCount, platform.PriceText(addFee), PayMethodLabel(payMethod))
+	if note != "" {
+		detail += " · " + note
+	}
+	if err := platform.LogOperation(ctx, tx, platform.OpFreeFlowStart, spotLbl, detail); err != nil {
+		return PayResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return PayResult{}, err
+	}
+	return res, nil
+}
+
+// EndOrderFreeFlow 结束台位畅饮活动并清台关单；若篮子里仍有未记账/未结账明细，则拦截提醒先处理。
+func EndOrderFreeFlow(ctx context.Context, pool *pgxpool.Pool, orderID int64) (loyalty.FreeFlowSession, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return loyalty.FreeFlowSession{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var spotKey string
+	var closedAt *time.Time
+	err = tx.QueryRow(ctx, `select spot, closed_at from orders where id=$1 for update`, orderID).Scan(&spotKey, &closedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return loyalty.FreeFlowSession{}, platform.UserErr("找不到这张账单")
+	}
+	if err != nil {
+		return loyalty.FreeFlowSession{}, err
+	}
+	if closedAt != nil {
+		return loyalty.FreeFlowSession{}, platform.UserErr("这张单已经结清")
+	}
+
+	ff, err := loyalty.LoadOrderActiveFreeFlow(ctx, tx, orderID, true)
+	if err != nil {
+		return loyalty.FreeFlowSession{}, err
+	}
+	if ff == nil {
+		return loyalty.FreeFlowSession{}, platform.UserErr("当前台位没有进行中的畅饮活动")
+	}
+
+	var unpaidCnt int
+	if err := tx.QueryRow(ctx, `select count(*)::int from order_items where order_id=$1 and paid_at is null`, orderID).Scan(&unpaidCnt); err != nil {
+		return loyalty.FreeFlowSession{}, err
+	}
+	if unpaidCnt > 0 {
+		return loyalty.FreeFlowSession{}, platform.UserErr("篮子里还有未记账或未结账商品，请先点击底部「记账/结账所选」处理后再结束畅饮")
+	}
+
+	if _, err := tx.Exec(ctx, `update order_free_flows set status='ended', ended_at=now() where id=$1`, ff.ID); err != nil {
+		return loyalty.FreeFlowSession{}, err
+	}
+	if _, err := tx.Exec(ctx, `update orders set closed_at=now() where id=$1 and closed_at is null`, orderID); err != nil {
+		return loyalty.FreeFlowSession{}, err
+	}
+
+	spotLbl := SpotLabel(spotKey)
+	detail := fmt.Sprintf("结束「%s」· %d人 · 累计收款 %s · 已记账 %d 杯 (%dml)",
+		ff.RuleName, ff.Headcount, platform.PriceText(ff.TotalPaidCents), ff.RecordedCups, ff.RecordedML)
+	if err := platform.LogOperation(ctx, tx, platform.OpFreeFlowEnd, spotLbl, detail); err != nil {
+		return loyalty.FreeFlowSession{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return loyalty.FreeFlowSession{}, err
+	}
+	ff.Status = "ended"
+	return *ff, nil
 }
 
 func LoadPayment(ctx context.Context, pool *pgxpool.Pool, id int64) (Payment, error) {
@@ -1273,7 +1776,7 @@ func LoadPayment(ctx context.Context, pool *pgxpool.Pool, id int64) (Payment, er
 	var spotKey string
 	var memberName, memberPhone *string
 	err := pool.QueryRow(ctx, `select p.id, p.order_id, p.amount_cents,
-		coalesce(p.gross_cents, p.amount_cents), p.discount_cents,
+		coalesce(p.gross_cents, p.amount_cents), p.discount_cents, p.free_flow_discount_cents,
 		p.pass_discount_cents, p.member_discount_cents, p.manual_discount_cents, p.points_discount_cents,
 		p.balance_paid_cents, coalesce(p.external_paid_cents, p.amount_cents),
 		p.items_count, p.method, p.discount_label, p.discount_note,
@@ -1285,7 +1788,7 @@ func LoadPayment(ctx context.Context, pool *pgxpool.Pool, id int64) (Payment, er
 		join orders o on o.id = p.order_id
 		left join members m on m.id = p.member_id
 		where p.id=$1`, id).
-		Scan(&p.ID, &p.OrderID, &p.Amount, &p.GrossCents, &p.DiscountCents,
+		Scan(&p.ID, &p.OrderID, &p.Amount, &p.GrossCents, &p.DiscountCents, &p.FreeFlowDiscountCents,
 			&p.PassDiscountCents, &p.MemberDiscountCents, &p.ManualDiscountCents, &p.PointsDiscountCents,
 			&p.BalancePaidCents, &p.ExternalPaidCents,
 			&p.Items, &p.Method, &p.DiscountLabel, &p.DiscountNote,
@@ -1316,6 +1819,9 @@ type PosBeer struct {
 
 func (p PosBeer) Sold() bool    { return p.KegID > 0 }
 func (p PosBeer) Label() string { return p.Brewery + " · " + p.Name }
+func (p PosBeer) CoversFreeFlow(ff *loyalty.FreeFlowSession, unitCents int) bool {
+	return ff != nil && ff.CoversBeer(p.No, unitCents)
+}
 func (p PosBeer) Cups() []catalog.Cup {
 	return catalog.Beer{Price150: p.Price150, Price330: p.Price330, Price500: p.Price500}.Cups()
 }

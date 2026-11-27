@@ -185,3 +185,115 @@ func TestCalculateCheckoutProRataZeroDrift(t *testing.T) {
 		t.Fatalf("zero-drift invariant violated: %+v sumPaid=%d sumDisc=%d", res, sumPaid, sumDisc)
 	}
 }
+
+func TestValidateAllowedTapsAndFreeFlowPricing(t *testing.T) {
+	norm, err := ValidateAllowedTaps(" 01, 2-5， #08、No.09号 ")
+	if err != nil {
+		t.Fatalf("ValidateAllowedTaps failed: %v", err)
+	}
+	if norm != "1,2-5,8,9" {
+		t.Fatalf("normalized taps = %q, want 1,2-5,8,9", norm)
+	}
+	for _, bad := range []string{"6-1", "A1-A2", "0-5", "1-300"} {
+		if _, err := ValidateAllowedTaps(bad); err == nil {
+			t.Fatalf("ValidateAllowedTaps(%q) should fail", bad)
+		}
+	}
+
+	if !MatchesAllowedTaps(norm, "01") || !MatchesAllowedTaps(norm, "3") || !MatchesAllowedTaps(norm, "8") {
+		t.Fatalf("expected taps 01, 3, 8 to match %q", norm)
+	}
+	if MatchesAllowedTaps(norm, "6") || MatchesAllowedTaps(norm, "") {
+		t.Fatalf("unexpected match for out-of-range or blank tap against %q", norm)
+	}
+	if !MatchesAllowedTaps("", "") {
+		t.Fatal("empty allowed_taps should cover all taps")
+	}
+
+	// 直接把畅饮方案当作普通结账折扣传入必须被拒绝
+	ffRule := &DiscountRule{ID: 6, Name: "周末畅饮", Kind: "free_flow", FixedCents: 12800, Scope: "beer", AllowStaff: true, Active: true}
+	if _, err := CalculateCheckout(PricingRequest{
+		Lines:     []OrderLineInput{{ItemID: 1, Kind: "beer", Name: "IPA", TapNo: "1", UnitCents: 4000, Qty: 1, ML: 330}},
+		Rule:      ffRule,
+		ActorRole: ui.RoleBoss,
+	}); err == nil {
+		t.Fatal("free_flow rule cannot be applied as post-checkout rule")
+	}
+
+	now := time.Now()
+	member := &MemberSnapshot{
+		ID:              2,
+		Name:            "李四",
+		TierName:        "黑金会员",
+		TierDiscountBPS: 9000,
+		TierScope:       "all",
+		Active:          true,
+		ActivePass: &PassInfo{
+			ID:          10,
+			PlanName:    "31天月卡",
+			Scope:       "beer",
+			BenefitType: "free_quota",
+			DailyLimit:  1,
+			StartsAt:    now.Add(-time.Hour),
+			ExpiresAt:   now.AddDate(0, 0, 30),
+			Status:      "active",
+		},
+	}
+
+	ff := &FreeFlowSession{
+		ID:             88,
+		OrderID:        12,
+		RuleName:       "周末畅饮",
+		UnitPriceCents: 12800,
+		Headcount:      2,
+		TotalPaidCents: 25600,
+		AllowedTaps:    "1-4",
+		MaxUnitCents:   4500,
+		Status:         "active",
+	}
+
+	lines := []OrderLineInput{
+		{ItemID: 1, Kind: "beer", Name: "1号淡艾", TapNo: "01", UnitCents: 3800, Qty: 2, ML: 330},  // 命中畅饮 -> ¥0（不消耗月卡）
+		{ItemID: 2, Kind: "beer", Name: "5号酸啤", TapNo: "5", UnitCents: 3500, Qty: 1, ML: 330},   // 超酒头 -> 会员9折（实付3150）
+		{ItemID: 3, Kind: "beer", Name: "2号增味世涛", TapNo: "2", UnitCents: 5800, Qty: 1, ML: 330}, // 超单杯限价 -> 触发月卡免单（优先免高价5800）
+	}
+	res, err := CalculateCheckout(PricingRequest{
+		Lines:          lines,
+		Member:         member,
+		ActiveFreeFlow: ff,
+		UsePass:        true,
+		ActorRole:      ui.RoleStaff,
+		LoyaltyCfg:     settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("CalculateCheckout with FreeFlow failed: %v", err)
+	}
+	if res.FreeFlowCups != 2 || res.FreeFlowDiscountCents != 7600 ||
+		res.PassCupsUsed != 1 || res.PassDiscountCents != 5800 ||
+		res.MemberDiscountCents != 350 || res.AmountCents != 3150 {
+		t.Fatalf("unexpected FreeFlow mixed checkout: %+v", res)
+	}
+	if !res.Lines[0].FreeFlowCovered || res.Lines[0].PaidCents != 0 ||
+		res.Lines[1].FreeFlowCovered || res.Lines[1].PaidCents != 3150 ||
+		res.Lines[2].FreeFlowCovered || res.Lines[2].PassRedeemedQty != 1 || res.Lines[2].PaidCents != 0 {
+		t.Fatalf("unexpected FreeFlow line breakdown: %+v", res.Lines)
+	}
+
+	// 若未绑定月卡，超单杯限价与超酒头啤酒均正常计价并享会员 9 折（3500+5800=9300 -> 折930 -> 实付8370）
+	noPassMember := *member
+	noPassMember.ActivePass = nil
+	resNoPass, err := CalculateCheckout(PricingRequest{
+		Lines:          lines,
+		Member:         &noPassMember,
+		ActiveFreeFlow: ff,
+		ActorRole:      ui.RoleStaff,
+		LoyaltyCfg:     settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("CalculateCheckout without pass failed: %v", err)
+	}
+	if resNoPass.FreeFlowCups != 2 || resNoPass.FreeFlowDiscountCents != 7600 ||
+		resNoPass.MemberDiscountCents != 930 || resNoPass.AmountCents != 8370 {
+		t.Fatalf("unexpected FreeFlow no-pass checkout: %+v", resNoPass)
+	}
+}

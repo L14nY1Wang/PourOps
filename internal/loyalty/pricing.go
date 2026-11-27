@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"pourops/internal/platform"
 	"pourops/internal/settings"
@@ -63,9 +65,155 @@ func DiscountKindLabel(k string) string {
 		return "抹零"
 	case "comp":
 		return "全额免单"
+	case "free_flow":
+		return "畅饮（先收费）"
 	default:
 		return k
 	}
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeTapToken 标准化单个酒头号（去前缀 #/No.、去尾部 号、大写字母、纯数字去前导零）。
+func NormalizeTapToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for {
+		trimmed := s
+		trimmed = strings.TrimPrefix(trimmed, "#")
+		if len(trimmed) >= 3 && strings.EqualFold(trimmed[:3], "no.") {
+			trimmed = trimmed[3:]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "号")
+		trimmed = strings.TrimSpace(trimmed)
+		if trimmed == s {
+			break
+		}
+		s = trimmed
+	}
+	if s == "" {
+		return ""
+	}
+	s = strings.ToUpper(s)
+	if isAllASCIIDigits(s) {
+		if n, err := strconv.Atoi(s); err == nil {
+			return strconv.Itoa(n)
+		}
+	}
+	return s
+}
+
+func splitRawTapParts(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	replacer := strings.NewReplacer("~", "-", "～", "-", "—", "-", "–", "-")
+	s = replacer.Replace(s)
+	for strings.Contains(s, " -") || strings.Contains(s, "- ") {
+		s = strings.ReplaceAll(s, " -", "-")
+		s = strings.ReplaceAll(s, "- ", "-")
+	}
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == '，' || r == '、' || r == ';' || r == '；' || unicode.IsSpace(r)
+	})
+}
+
+// ValidateAllowedTaps 解析、校验并规范化畅饮允许的酒头号列表（支持 1-6 与 1,3,5,A1）；留空表示不限酒头。
+func ValidateAllowedTaps(raw string) (string, error) {
+	parts := splitRawTapParts(raw)
+	if len(parts) == 0 {
+		return "", nil
+	}
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.Contains(part, "-") {
+			leftRaw, rightRaw, _ := strings.Cut(part, "-")
+			if strings.Contains(rightRaw, "-") {
+				return "", platform.UserErr("酒头范围格式有误（如 1-6）")
+			}
+			left := NormalizeTapToken(leftRaw)
+			right := NormalizeTapToken(rightRaw)
+			if !isAllASCIIDigits(left) || !isAllASCIIDigits(right) {
+				return "", platform.UserErr("酒头范围格式需为数字区间（如 1-6）")
+			}
+			a, errA := strconv.Atoi(left)
+			b, errB := strconv.Atoi(right)
+			if errA != nil || errB != nil || a < 1 || b > 999 || a > b || b-a > 200 {
+				return "", platform.UserErr("酒头区间需在 1–999 且起止合理（单段跨度不超过 200）")
+			}
+			tok := fmt.Sprintf("%d-%d", a, b)
+			if !seen[tok] {
+				seen[tok] = true
+				out = append(out, tok)
+			}
+			continue
+		}
+		tok := NormalizeTapToken(part)
+		if tok == "" {
+			continue
+		}
+		if utf8.RuneCountInString(tok) > 16 {
+			return "", platform.UserErr("单个酒头编号过长（最多 16 字）")
+		}
+		if !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+	}
+	if len(out) == 0 {
+		return "", nil
+	}
+	return strings.Join(out, ","), nil
+}
+
+// MatchesAllowedTaps 判断指定酒头号是否落在畅饮限制内；allowedTaps 为空表示不限制酒头。
+func MatchesAllowedTaps(allowedTaps, tapNo string) bool {
+	parts := splitRawTapParts(allowedTaps)
+	if len(parts) == 0 {
+		return true
+	}
+	target := NormalizeTapToken(tapNo)
+	if target == "" {
+		return false
+	}
+	targetNum := -1
+	if isAllASCIIDigits(target) {
+		if n, err := strconv.Atoi(target); err == nil {
+			targetNum = n
+		}
+	}
+	for _, part := range parts {
+		if leftRaw, rightRaw, ok := strings.Cut(part, "-"); ok {
+			left := NormalizeTapToken(leftRaw)
+			right := NormalizeTapToken(rightRaw)
+			if isAllASCIIDigits(left) && isAllASCIIDigits(right) && targetNum >= 0 {
+				lo, errLo := strconv.Atoi(left)
+				hi, errHi := strconv.Atoi(right)
+				if errLo == nil && errHi == nil && targetNum >= lo && targetNum <= hi {
+					return true
+				}
+			}
+			continue
+		}
+		if NormalizeTapToken(part) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func scopeMatches(scope, kind string) bool {
@@ -228,16 +376,18 @@ func (m MemberSnapshot) TierDiscountText() string {
 	return DiscountBPSLabel(m.TierDiscountBPS)
 }
 
-// DiscountRule 描述后台配置的一条预设折扣方案。
+// DiscountRule 描述后台配置的一条预设折扣或畅饮方案。
 type DiscountRule struct {
 	ID              int64
 	Name            string
-	Kind            string // percent | fixed | round_down | comp
+	Kind            string // percent | fixed | round_down | comp | free_flow
 	DiscountBPS     int
 	FixedCents      int
 	RoundUnitCents  int
 	Scope           string // all | beer | retail
 	MinAmountCents  int
+	AllowedTaps     string
+	MaxUnitCents    int
 	AllowStaff      bool
 	StackWithMember bool
 	Active          bool
@@ -246,6 +396,20 @@ type DiscountRule struct {
 
 func (r DiscountRule) KindText() string  { return DiscountKindLabel(r.Kind) }
 func (r DiscountRule) ScopeText() string { return ScopeLabel(r.Scope) }
+func (r DiscountRule) IsFreeFlow() bool  { return r.Kind == "free_flow" }
+func (r DiscountRule) FreeFlowRestrictionText() string {
+	var parts []string
+	if taps := strings.TrimSpace(r.AllowedTaps); taps != "" {
+		parts = append(parts, "酒头 "+strings.ReplaceAll(taps, ",", "/"))
+	}
+	if r.MaxUnitCents > 0 {
+		parts = append(parts, "单杯≤"+platform.PriceText(r.MaxUnitCents))
+	}
+	if len(parts) == 0 {
+		return "全酒头桶装不限价"
+	}
+	return strings.Join(parts, " · ")
+}
 func (r DiscountRule) Summary() string {
 	switch r.Kind {
 	case "percent":
@@ -256,10 +420,63 @@ func (r DiscountRule) Summary() string {
 		return "抹零至 " + platform.PriceText(r.RoundUnitCents) + " 整倍"
 	case "comp":
 		return "全额免单"
+	case "free_flow":
+		return fmt.Sprintf("畅饮 %s/人（%s）", platform.PriceText(r.FixedCents), r.FreeFlowRestrictionText())
 	default:
 		return r.Name
 	}
 }
+
+// FreeFlowSession 表示某张台位账单正在进行的畅饮会话及已记账杯数进度。
+type FreeFlowSession struct {
+	ID             int64      `json:"id"`
+	OrderID        int64      `json:"order_id"`
+	DiscountRuleID *int64     `json:"discount_rule_id,omitempty"`
+	RuleName       string     `json:"rule_name"`
+	UnitPriceCents int        `json:"unit_price_cents"`
+	Headcount      int        `json:"headcount"`
+	TotalPaidCents int        `json:"total_paid_cents"`
+	AllowedTaps    string     `json:"allowed_taps"`
+	MaxUnitCents   int        `json:"max_unit_cents"`
+	Status         string     `json:"status"` // active | ended
+	StartedAt      time.Time  `json:"started_at"`
+	EndedAt        *time.Time `json:"ended_at,omitempty"`
+	Actor          string     `json:"actor"`
+	Note           string     `json:"note"`
+	RecordedCups   int        `json:"recorded_cups"`
+	RecordedML     int        `json:"recorded_ml"`
+}
+
+func (f FreeFlowSession) IsActive() bool {
+	return f.ID > 0 && f.Status == "active"
+}
+
+// CoversBeer 判断指定酒头号与单杯原价是否在本次畅饮会话免费记账范围内。
+func (f FreeFlowSession) CoversBeer(tapNo string, unitCents int) bool {
+	if !f.IsActive() {
+		return false
+	}
+	if !MatchesAllowedTaps(f.AllowedTaps, tapNo) {
+		return false
+	}
+	if f.MaxUnitCents > 0 && unitCents > f.MaxUnitCents {
+		return false
+	}
+	return true
+}
+
+func (f FreeFlowSession) RestrictionText() string {
+	return DiscountRule{
+		Kind:         "free_flow",
+		AllowedTaps:  f.AllowedTaps,
+		MaxUnitCents: f.MaxUnitCents,
+	}.FreeFlowRestrictionText()
+}
+
+func (f FreeFlowSession) UnitPriceText() string { return platform.PriceText(f.UnitPriceCents) }
+func (f FreeFlowSession) TotalPaidText() string { return platform.PriceText(f.TotalPaidCents) }
+func (f FreeFlowSession) StartedText() string   { return platform.DateTimeText(&f.StartedAt) }
+func (f FreeFlowSession) EndedText() string     { return platform.DateTimeText(f.EndedAt) }
 
 // CustomDiscount 表示店长/BOSS 在点餐台临时录入的自定义打折或立减。
 type CustomDiscount struct {
@@ -283,27 +500,31 @@ type OrderLineInput struct {
 	ItemID    int64
 	Kind      string // beer | retail
 	Name      string
+	TapNo     string
 	UnitCents int
 	Qty       int
 	ML        int
 }
 
 type LinePricing struct {
-	ItemID          int64  `json:"item_id"`
-	Kind            string `json:"kind"`
-	GrossCents      int    `json:"gross_cents"`
-	DiscountCents   int    `json:"discount_cents"`
-	PaidCents       int    `json:"paid_cents"`
-	PassRedeemedQty int    `json:"pass_redeemed_qty"`
-	PassDiscCents   int    `json:"pass_disc_cents"`
-	TierDiscCents   int    `json:"tier_disc_cents"`
-	ManualDiscCents int    `json:"manual_disc_cents"`
-	PointsDiscCents int    `json:"points_disc_cents"`
+	ItemID            int64  `json:"item_id"`
+	Kind              string `json:"kind"`
+	GrossCents        int    `json:"gross_cents"`
+	DiscountCents     int    `json:"discount_cents"`
+	PaidCents         int    `json:"paid_cents"`
+	FreeFlowDiscCents int    `json:"free_flow_disc_cents"`
+	FreeFlowCovered   bool   `json:"free_flow_covered"`
+	PassRedeemedQty   int    `json:"pass_redeemed_qty"`
+	PassDiscCents     int    `json:"pass_disc_cents"`
+	TierDiscCents     int    `json:"tier_disc_cents"`
+	ManualDiscCents   int    `json:"manual_disc_cents"`
+	PointsDiscCents   int    `json:"points_disc_cents"`
 }
 
 type PricingRequest struct {
 	Lines             []OrderLineInput
 	Member            *MemberSnapshot
+	ActiveFreeFlow    *FreeFlowSession
 	UsePass           bool
 	PassCupsRequested int // <=0 表示按今日可用配额自动核销符合条件最高价杯
 	Rule              *DiscountRule
@@ -317,24 +538,27 @@ type PricingRequest struct {
 }
 
 type PricingResult struct {
-	GrossCents          int           `json:"gross_cents"`
-	AmountCents         int           `json:"amount_cents"`
-	DiscountCents       int           `json:"discount_cents"`
-	PassDiscountCents   int           `json:"pass_discount_cents"`
-	MemberDiscountCents int           `json:"member_discount_cents"`
-	ManualDiscountCents int           `json:"manual_discount_cents"`
-	PointsDiscountCents int           `json:"points_discount_cents"`
-	PassCupsUsed        int           `json:"pass_cups_used"`
-	MemberPassID        *int64        `json:"member_pass_id,omitempty"`
-	DiscountRuleID      *int64        `json:"discount_rule_id,omitempty"`
-	DiscountLabel       string        `json:"discount_label"`
-	DiscountNote        string        `json:"discount_note"`
-	PointsSpent         int           `json:"points_spent"`
-	PointsEarned        int           `json:"points_earned"`
-	BalancePaidCents    int           `json:"balance_paid_cents"`
-	ExternalPaidCents   int           `json:"external_paid_cents"`
-	LifetimeSpentDelta  int64         `json:"lifetime_spent_delta"`
-	Lines               []LinePricing `json:"lines"`
+	GrossCents            int           `json:"gross_cents"`
+	AmountCents           int           `json:"amount_cents"`
+	DiscountCents         int           `json:"discount_cents"`
+	FreeFlowDiscountCents int           `json:"free_flow_discount_cents"`
+	FreeFlowCups          int           `json:"free_flow_cups"`
+	FreeFlowID            *int64        `json:"free_flow_id,omitempty"`
+	PassDiscountCents     int           `json:"pass_discount_cents"`
+	MemberDiscountCents   int           `json:"member_discount_cents"`
+	ManualDiscountCents   int           `json:"manual_discount_cents"`
+	PointsDiscountCents   int           `json:"points_discount_cents"`
+	PassCupsUsed          int           `json:"pass_cups_used"`
+	MemberPassID          *int64        `json:"member_pass_id,omitempty"`
+	DiscountRuleID        *int64        `json:"discount_rule_id,omitempty"`
+	DiscountLabel         string        `json:"discount_label"`
+	DiscountNote          string        `json:"discount_note"`
+	PointsSpent           int           `json:"points_spent"`
+	PointsEarned          int           `json:"points_earned"`
+	BalancePaidCents      int           `json:"balance_paid_cents"`
+	ExternalPaidCents     int           `json:"external_paid_cents"`
+	LifetimeSpentDelta    int64         `json:"lifetime_spent_delta"`
+	Lines                 []LinePricing `json:"lines"`
 }
 
 // allocateProRata 使用最大余数法把整单优惠分摊到符合条件且仍有余款的明细行，严格保证分摊和零尾差。
@@ -416,6 +640,9 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		if !req.Rule.Active {
 			return PricingResult{}, platform.UserErr("该折扣方案已停用")
 		}
+		if req.Rule.Kind == "free_flow" {
+			return PricingResult{}, platform.UserErr("畅饮活动需先收费开通，再对活动内酒品记账")
+		}
 		if !req.Rule.AllowStaff && !privileged {
 			return PricingResult{}, platform.UserErr("当前账号无权使用「" + req.Rule.Name + "」，请联系店长或 BOSS")
 		}
@@ -472,7 +699,27 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 	var labels []string
 	isComp := req.Rule != nil && req.Rule.Kind == "comp"
 
-	// 1. 月卡配额免单（若选择了免单规则 comp，则保留月卡今日配额不浪费）
+	// 0. 畅饮会话覆盖（活动酒头号与价格上限内的桶装啤酒记账为 ¥0，不浪费月卡当日配额）
+	if req.ActiveFreeFlow != nil && req.ActiveFreeFlow.IsActive() {
+		for i, l := range req.Lines {
+			if l.Kind != "beer" || !req.ActiveFreeFlow.CoversBeer(l.TapNo, l.UnitCents) {
+				continue
+			}
+			saved := rems[i]
+			rems[i] = 0
+			lineOut[i].FreeFlowCovered = true
+			lineOut[i].FreeFlowDiscCents = saved
+			res.FreeFlowDiscountCents += saved
+			res.FreeFlowCups += l.Qty
+		}
+		if res.FreeFlowCups > 0 {
+			ffID := req.ActiveFreeFlow.ID
+			res.FreeFlowID = &ffID
+			labels = append(labels, fmt.Sprintf("%s畅饮记账%d杯", req.ActiveFreeFlow.RuleName, res.FreeFlowCups))
+		}
+	}
+
+	// 1. 月卡配额免单（若选择了免单规则 comp，则保留月卡今日配额不浪费；已被畅饮覆盖的杯型不消耗月卡）
 	if !isComp && req.UsePass && req.Member != nil && req.Member.ActivePass != nil {
 		pass := req.Member.ActivePass
 		avail := pass.RemainingToday()
@@ -486,7 +733,7 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 			}
 			var slots []cupSlot
 			for i, l := range req.Lines {
-				if l.UnitCents <= 0 || !scopeMatches(pass.Scope, l.Kind) {
+				if rems[i] <= 0 || l.UnitCents <= 0 || !scopeMatches(pass.Scope, l.Kind) {
 					continue
 				}
 				if pass.MaxML > 0 && l.Kind == "beer" && l.ML > pass.MaxML {

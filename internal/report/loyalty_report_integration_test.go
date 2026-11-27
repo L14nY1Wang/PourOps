@@ -107,3 +107,113 @@ func TestLoyaltyReportReconciliationAndOrderRecords(t *testing.T) {
 		t.Fatalf("订单详情报表记录不对: order=%+v checkouts=%+v", recOrd, checkouts)
 	}
 }
+
+func TestFreeFlowReportReconciliation(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
+
+	var beerID, kegID int64
+	if err := pool.QueryRow(ctx, `insert into beers (no, brewery, name, price_330, on_screen)
+		values ('1', '测试酒厂', '畅饮拉格', 4500, true) returning id`).Scan(&beerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `insert into kegs (beer_id, capacity_ml, cost_cents, placed_at, tapped_at)
+		values ($1, 20000, 20000, now(), now()) returning id`, beerID).Scan(&kegID); err != nil {
+		t.Fatal(err)
+	}
+	retailID := seedRetail(t, pool, 3000, 1000, 10)
+
+	ruleID, err := loyalty.SaveDiscountRule(ctx, pool, loyalty.DiscountRule{
+		Name:         "百元畅饮测试",
+		Kind:         "free_flow",
+		FixedCents:   10000,
+		AllowedTaps:  "1-3",
+		MaxUnitCents: 5000,
+		AllowStaff:   true,
+		Active:       true,
+		SortOrder:    80,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	orderID, err := pos.EnsureOrder(ctx, pool, "table-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pos.StartOrderFreeFlow(ctx, pool, pos.ManualGateway{}, orderID, ruleID, 2, "cash", "", "rep-ff-1", ui.RoleManager); err != nil {
+		t.Fatal(err)
+	}
+	if err := pos.AddBeerOrderItem(ctx, pool, orderID, kegID, 330); err != nil {
+		t.Fatal(err)
+	}
+	if err := pos.AddBeerOrderItem(ctx, pool, orderID, kegID, 330); err != nil {
+		t.Fatal(err)
+	}
+	if err := pos.AddRetailOrderItem(ctx, pool, orderID, retailID); err != nil {
+		t.Fatal(err)
+	}
+	ids := unpaidIDs(t, pool, orderID)
+	if _, err := pos.PayItemsWithOptions(ctx, pool, pos.ManualGateway{}, orderID, ids, pos.PayOptions{
+		Method:         "qr",
+		IdempotencyKey: "rep-ff-pay",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pos.EndOrderFreeFlow(ctx, pool, orderID); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	start := platform.BusinessDayStart(now)
+	end := start.AddDate(0, 0, 1)
+	tx, err := beginReadOnlyTimeoutTx(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+
+	sales, err := LoadSalesInsights(ctx, tx, start, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 畅饮收入 20000 计入桶装营业额，2 杯成本 660；零售 3000 成本 1000
+	if sales.Draft.Revenue != 20000 || sales.Draft.Qty != 2 || sales.Draft.Cost != 660 ||
+		sales.Retail.Revenue != 3000 || sales.Retail.Cost != 1000 ||
+		sales.Current.Revenue != 23000 || sales.Current.Cost != 1660 {
+		t.Fatalf("畅饮销售口径不对: %+v", sales)
+	}
+	topRev := int64(0)
+	for _, it := range sales.Top {
+		topRev += it.Revenue
+	}
+	if topRev != sales.Current.Revenue {
+		t.Fatalf("Top 榜单营收 (%d) 应与总营业额 (%d) 严格对账: %+v", topRev, sales.Current.Revenue, sales.Top)
+	}
+
+	posIn, err := LoadPOSInsights(ctx, tx, start, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if posIn.Received != 23000 || posIn.Orders != 1 {
+		t.Fatalf("POSInsights 不对: %+v", posIn)
+	}
+
+	li, err := LoadLoyaltyInsights(ctx, tx, start, end, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if li.DiscountTotal != 0 || li.FreeFlowRevenueCents != 20000 || li.FreeFlowCups != 2 || li.ExternalReceivedCents != 23000 {
+		t.Fatalf("LoyaltyInsights 畅饮统计不对: %+v", li)
+	}
+	_ = tx.Rollback(ctx)
+
+	recOrd, _, unpaid, _, err := LoadRecordDetail(ctx, pool, orderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recOrd.Total != 23000 || recOrd.Paid != 23000 || recOrd.Pending != 0 || recOrd.Discount != 0 ||
+		recOrd.Status != "settled" || len(unpaid) != 0 {
+		t.Fatalf("畅饮订单审计明细不对: order=%+v unpaid=%d", recOrd, len(unpaid))
+	}
+}

@@ -99,6 +99,9 @@
     <div class="pos-figure"><span>周期现金总流入</span><strong>{{.Loyalty.TotalCashInflowText}}</strong><small class="text-muted">POS外部 {{.Loyalty.ExternalReceivedText}} + 储值 {{.Loyalty.RechargeCashText}} + 售卡 {{.Loyalty.PassSalesCashText}}</small></div>
     <div class="pos-figure"><span>优惠让利 / 月卡</span><strong>{{.Loyalty.DiscountTotalText}}</strong><small class="text-muted">月卡核销 {{.Loyalty.PassCupsRedeemed}} 杯（省 {{.Loyalty.PassSavedText}}）</small></div>
     <div class="pos-figure"><span>储值充消情况</span><strong>{{.Loyalty.RechargeCashText}}</strong><small class="text-muted">赠金 {{.Loyalty.RechargeBonusText}} · 储值消费 {{.Loyalty.BalanceConsumedText}}</small></div>
+    {{if or (gt .Loyalty.FreeFlowRevenueCents 0) (gt .Loyalty.FreeFlowCups 0)}}
+    <div class="pos-figure"><span>畅饮实收 / 出杯</span><strong>{{.Loyalty.FreeFlowRevenueText}}</strong><small class="text-muted">畅饮记账 {{.Loyalty.FreeFlowCups}} 杯</small></div>
+    {{end}}
     <div class="pos-figure"><span>会员负债快照</span><strong>{{.Loyalty.TotalBalanceLiabilityText}}</strong><small class="text-muted">{{.Loyalty.TotalMembers}} 位会员 · {{.Loyalty.ActivePasses}} 张有效月卡</small></div>
   </div>
 </section>

@@ -52,6 +52,8 @@ const (
 	OpPassIssue      = "pass_issue"
 	OpPassRevoke     = "pass_revoke"
 	OpDiscount       = "discount"
+	OpFreeFlowStart  = "free_flow_start"
+	OpFreeFlowEnd    = "free_flow_end"
 )
 
 // LogOperation 在业务事务里写入一条营运流水：业务回滚，流水同步回滚。

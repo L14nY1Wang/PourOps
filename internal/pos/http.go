@@ -32,6 +32,7 @@ type PosPage struct {
 	PosOrderID        int64
 	PayToken          string
 	DiscountRules     []loyalty.DiscountRule
+	FreeFlowRules     []loyalty.DiscountRule
 	CanCustomDiscount bool
 	PassPlans         []loyalty.PassPlan
 	LoyaltyCfg        settings.LoyaltyConfig
@@ -116,6 +117,9 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, guards ui.Guards) {
 	mux.HandleFunc("POST /pos/order/{id}/item/{item}/more", guards.Any(s.PosMoreItem))
 	mux.HandleFunc("POST /pos/order/{id}/member", guards.Any(s.PosBindOrderMember))
 	mux.HandleFunc("POST /pos/order/{id}/preview", guards.Any(s.PosPreviewPay))
+	mux.HandleFunc("POST /pos/order/{id}/free-flow/start", guards.Any(s.PosFreeFlowStart))
+	mux.HandleFunc("POST /pos/order/{id}/free-flow/add", guards.Any(s.PosFreeFlowAdd))
+	mux.HandleFunc("POST /pos/order/{id}/free-flow/end", guards.Any(s.PosFreeFlowEnd))
 	mux.HandleFunc("POST /pos/order/{id}/pay", guards.Any(s.PosPay))
 	mux.HandleFunc("GET /pos/pay/{id}", guards.Any(s.PosPayPage))
 
@@ -228,7 +232,12 @@ func (s *Service) PosOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, rule := range allRules {
-		if rule.AllowStaff || canCustom {
+		if !rule.AllowStaff && !canCustom {
+			continue
+		}
+		if rule.IsFreeFlow() {
+			data.FreeFlowRules = append(data.FreeFlowRules, rule)
+		} else {
 			data.DiscountRules = append(data.DiscountRules, rule)
 		}
 	}
@@ -711,6 +720,164 @@ func (s *Service) PosPreviewPay(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Service) afterPayEffects(ctx context.Context, res PayResult) {
+	if res.Replayed {
+		return
+	}
+	if s.printer != nil {
+		receipt := Receipt{
+			PaymentID:         res.PaymentID,
+			OrderID:           res.OrderID,
+			SpotLabel:         res.SpotLabel,
+			GrossCents:        res.GrossCents,
+			DiscountCents:     res.DiscountCents,
+			AmountCents:       res.AmountCents,
+			BalancePaidCents:  res.BalancePaidCents,
+			ExternalPaidCents: res.ExternalPaidCents,
+			DiscountLabel:     res.DiscountLabel,
+			MemberName:        res.MemberName,
+			PointsEarned:      res.PointsEarned,
+			PassCupsUsed:      res.PassCupsUsed,
+			ItemsCount:        res.ItemsCount,
+			Actor:             platform.OperationActor(ctx),
+			Lines:             res.Lines,
+		}
+		printCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		if err := s.printer.Print(printCtx, receipt); err != nil {
+			log.Printf("pos receipt print (%s) payment %d failed: %v", s.printer.Name(), res.PaymentID, err)
+		}
+		cancel()
+	}
+	if s.bus != nil {
+		s.bus.Publish(ctx, event.EventOrderPaid, res.SpotLabel, map[string]any{
+			"payment_id":               res.PaymentID,
+			"order_id":                 res.OrderID,
+			"spot":                     res.Spot,
+			"spot_label":               res.SpotLabel,
+			"gross_cents":              res.GrossCents,
+			"discount_cents":           res.DiscountCents,
+			"free_flow_discount_cents": res.FreeFlowDiscountCents,
+			"free_flow_cups":           res.FreeFlowCups,
+			"amount_cents":             res.AmountCents,
+			"balance_paid_cents":       res.BalancePaidCents,
+			"external_paid_cents":      res.ExternalPaidCents,
+			"discount_label":           res.DiscountLabel,
+			"member_id":                res.MemberID,
+			"member_name":              res.MemberName,
+			"pass_cups_used":           res.PassCupsUsed,
+			"points_spent":             res.PointsSpent,
+			"points_earned":            res.PointsEarned,
+			"items_count":              res.ItemsCount,
+			"closed":                   res.Closed,
+			"method":                   res.Method,
+			"lines":                    res.Lines,
+		})
+		if res.PassCupsUsed > 0 {
+			s.bus.Publish(ctx, event.EventPassRedeemed, platform.MemberSubject(res.MemberName, res.MemberPhone), map[string]any{
+				"payment_id":  res.PaymentID,
+				"order_id":    res.OrderID,
+				"member_id":   res.MemberID,
+				"pass_id":     res.MemberPassID,
+				"cups":        res.PassCupsUsed,
+				"saved_cents": res.PassDiscountCents,
+			})
+		}
+		for _, low := range res.LowStock {
+			s.bus.Publish(ctx, event.EventRetailLowStock, platform.RetailSubject(low.Name), map[string]any{
+				"item_id": low.ItemID,
+				"name":    low.Name,
+				"stock":   low.Stock,
+				"active":  low.Active,
+			})
+		}
+	}
+}
+
+func (s *Service) PosFreeFlowStart(w http.ResponseWriter, r *http.Request) {
+	orderID, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	back := fmt.Sprintf("/pos/order/%d", orderID)
+	ruleID, _ := strconv.ParseInt(r.FormValue("rule_id"), 10, 64)
+	hcPtr, err := platform.ParseStrictInt(r.FormValue("headcount"), "畅饮人数", 1, 50)
+	if err != nil {
+		platform.RedirectErr(w, r, back, err.Error())
+		return
+	}
+	headcount := 1
+	if hcPtr != nil {
+		headcount = *hcPtr
+	}
+	res, err := StartOrderFreeFlow(
+		r.Context(), s.pool, s.gateway, orderID, ruleID, headcount,
+		r.FormValue("method"), r.FormValue("note"), r.FormValue("idempotency_key"),
+		platform.ActorRole(r.Context()),
+	)
+	if err != nil {
+		msg := "开通畅饮失败，请稍后重试"
+		if um, ok := platform.UserErrorMessage(err); ok {
+			msg = um
+		} else {
+			log.Printf("pos free-flow start (%d): %v", orderID, err)
+		}
+		platform.RedirectErr(w, r, back, msg)
+		return
+	}
+	s.afterPayEffects(r.Context(), res)
+	platform.RedirectMsg(w, r, back,
+		fmt.Sprintf("已收款 %s 开通畅饮（%d人），现在可点击活动内酒品按 ¥0 记账",
+			platform.PriceText(res.AmountCents), res.ItemsCount))
+}
+
+func (s *Service) PosFreeFlowAdd(w http.ResponseWriter, r *http.Request) {
+	orderID, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	back := fmt.Sprintf("/pos/order/%d", orderID)
+	hcPtr, err := platform.ParseStrictInt(r.FormValue("headcount"), "追加人数", 1, 50)
+	if err != nil {
+		platform.RedirectErr(w, r, back, err.Error())
+		return
+	}
+	addCount := 1
+	if hcPtr != nil {
+		addCount = *hcPtr
+	}
+	res, err := AddOrderFreeFlowHeadcount(
+		r.Context(), s.pool, s.gateway, orderID, addCount,
+		r.FormValue("method"), r.FormValue("note"), r.FormValue("idempotency_key"),
+		platform.ActorRole(r.Context()),
+	)
+	if err != nil {
+		msg := "追加畅饮人数失败，请稍后重试"
+		if um, ok := platform.UserErrorMessage(err); ok {
+			msg = um
+		} else {
+			log.Printf("pos free-flow add (%d): %v", orderID, err)
+		}
+		platform.RedirectErr(w, r, back, msg)
+		return
+	}
+	s.afterPayEffects(r.Context(), res)
+	platform.RedirectMsg(w, r, back,
+		fmt.Sprintf("已收款 %s 追加 %d 人畅饮", platform.PriceText(res.AmountCents), res.ItemsCount))
+}
+
+func (s *Service) PosFreeFlowEnd(w http.ResponseWriter, r *http.Request) {
+	orderID, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	back := fmt.Sprintf("/pos/order/%d", orderID)
+	ff, err := EndOrderFreeFlow(r.Context(), s.pool, orderID)
+	if err != nil {
+		msg := "结束畅饮失败，请稍后重试"
+		if um, ok := platform.UserErrorMessage(err); ok {
+			msg = um
+		} else {
+			log.Printf("pos free-flow end (%d): %v", orderID, err)
+		}
+		platform.RedirectErr(w, r, back, msg)
+		return
+	}
+	platform.RedirectMsg(w, r, "/pos/",
+		fmt.Sprintf("「%s」已结束畅饮并清台（%d人 · 共记账 %d 杯 · %dml）",
+			ff.RuleName, ff.Headcount, ff.RecordedCups, ff.RecordedML))
+}
+
 func (s *Service) PosPay(w http.ResponseWriter, r *http.Request) {
 	orderID, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	back := fmt.Sprintf("/pos/order/%d", orderID)
@@ -735,73 +902,7 @@ func (s *Service) PosPay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !res.Replayed {
-		if s.printer != nil {
-			receipt := Receipt{
-				PaymentID:         res.PaymentID,
-				OrderID:           res.OrderID,
-				SpotLabel:         res.SpotLabel,
-				GrossCents:        res.GrossCents,
-				DiscountCents:     res.DiscountCents,
-				AmountCents:       res.AmountCents,
-				BalancePaidCents:  res.BalancePaidCents,
-				ExternalPaidCents: res.ExternalPaidCents,
-				DiscountLabel:     res.DiscountLabel,
-				MemberName:        res.MemberName,
-				PointsEarned:      res.PointsEarned,
-				PassCupsUsed:      res.PassCupsUsed,
-				ItemsCount:        res.ItemsCount,
-				Actor:             platform.OperationActor(r.Context()),
-				Lines:             res.Lines,
-			}
-			printCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-			if err := s.printer.Print(printCtx, receipt); err != nil {
-				log.Printf("pos receipt print (%s) payment %d failed: %v", s.printer.Name(), res.PaymentID, err)
-			}
-			cancel()
-		}
-		if s.bus != nil {
-			s.bus.Publish(r.Context(), event.EventOrderPaid, res.SpotLabel, map[string]any{
-				"payment_id":          res.PaymentID,
-				"order_id":            res.OrderID,
-				"spot":                res.Spot,
-				"spot_label":          res.SpotLabel,
-				"gross_cents":         res.GrossCents,
-				"discount_cents":      res.DiscountCents,
-				"amount_cents":        res.AmountCents,
-				"balance_paid_cents":  res.BalancePaidCents,
-				"external_paid_cents": res.ExternalPaidCents,
-				"discount_label":      res.DiscountLabel,
-				"member_id":           res.MemberID,
-				"member_name":         res.MemberName,
-				"pass_cups_used":      res.PassCupsUsed,
-				"points_spent":        res.PointsSpent,
-				"points_earned":       res.PointsEarned,
-				"items_count":         res.ItemsCount,
-				"closed":              res.Closed,
-				"method":              res.Method,
-				"lines":               res.Lines,
-			})
-			if res.PassCupsUsed > 0 {
-				s.bus.Publish(r.Context(), event.EventPassRedeemed, platform.MemberSubject(res.MemberName, res.MemberPhone), map[string]any{
-					"payment_id":  res.PaymentID,
-					"order_id":    res.OrderID,
-					"member_id":   res.MemberID,
-					"pass_id":     res.MemberPassID,
-					"cups":        res.PassCupsUsed,
-					"saved_cents": res.PassDiscountCents,
-				})
-			}
-			for _, low := range res.LowStock {
-				s.bus.Publish(r.Context(), event.EventRetailLowStock, platform.RetailSubject(low.Name), map[string]any{
-					"item_id": low.ItemID,
-					"name":    low.Name,
-					"stock":   low.Stock,
-					"active":  low.Active,
-				})
-			}
-		}
-	}
+	s.afterPayEffects(r.Context(), res)
 
 	var notes []string
 	if res.SkippedCount > 0 {
@@ -809,6 +910,12 @@ func (s *Service) PosPay(w http.ResponseWriter, r *http.Request) {
 	}
 	if res.OverSoldCount > 0 {
 		notes = append(notes, fmt.Sprintf("提醒：%d 款酒水累计售出已超标称桶容量", res.OverSoldCount))
+	}
+	// 纯畅饮出酒记账（实付 ¥0 且台位保持开启）：直接回到本台位继续续杯点单，减少无效跳转
+	if res.AmountCents == 0 && res.FreeFlowCups > 0 && !res.Closed {
+		notes = append([]string{fmt.Sprintf("已记账 %d 杯畅饮出酒（已扣桶容成本），台位保持开启", res.FreeFlowCups)}, notes...)
+		platform.RedirectMsg(w, r, back, strings.Join(notes, "；"))
+		return
 	}
 	if len(notes) > 0 {
 		platform.RedirectMsg(w, r, fmt.Sprintf("/pos/pay/%d", res.PaymentID), strings.Join(notes, "；"))

@@ -95,6 +95,7 @@ type RecordItem struct {
 	DiscountCents   int
 	PaidCents       *int
 	PassRedeemedQty int
+	FreeFlowID      *int64
 	PaidAt          *time.Time
 	PaymentID       *int64
 }
@@ -116,6 +117,8 @@ func (i RecordItem) KindText() string {
 		return "桶装"
 	case "retail":
 		return "零售"
+	case "free_flow":
+		return "畅饮"
 	}
 	return i.Kind
 }
@@ -206,6 +209,8 @@ var RecordKinds = []RecordOption{
 	{platform.OpPassIssue, "办理月卡"},
 	{platform.OpPassRevoke, "作废月卡"},
 	{platform.OpDiscount, "人工折扣"},
+	{platform.OpFreeFlowStart, "开通畅饮"},
+	{platform.OpFreeFlowEnd, "结束畅饮"},
 }
 
 var RecordKindOptions = append([]RecordOption{{"", "全部"}}, RecordKinds...)
@@ -252,7 +257,7 @@ func validOperationKind(v string) bool {
 const recordItemsAgg = `
 	select (sum(coalesce(paid_cents, unit_cents::bigint * qty)))::bigint as total,
 	       (sum(unit_cents::bigint * qty))::bigint as gross,
-	       (sum(discount_cents))::bigint as discount,
+	       (sum(discount_cents) filter (where free_flow_id is null))::bigint as discount,
 	       (sum(unit_cents::bigint * qty) filter (where paid_at is null))::bigint as pending
 	from order_items where order_id = o.id`
 
@@ -431,7 +436,7 @@ func LoadRecordDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (Record
 		return o, nil, nil, nil, err
 	}
 
-	irows, err := tx.Query(ctx, `select id, kind, name, unit_cents, qty, ml, discount_cents, paid_cents, pass_redeemed_qty, paid_at, payment_id
+	irows, err := tx.Query(ctx, `select id, kind, name, unit_cents, qty, ml, discount_cents, paid_cents, pass_redeemed_qty, free_flow_id, paid_at, payment_id
 		from order_items where order_id=$1 order by id`, id)
 	if err != nil {
 		return o, nil, nil, nil, err
@@ -441,7 +446,7 @@ func LoadRecordDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (Record
 	for irows.Next() {
 		var it RecordItem
 		if err := irows.Scan(&it.ID, &it.Kind, &it.Name, &it.UnitCents, &it.Qty, &it.ML,
-			&it.DiscountCents, &it.PaidCents, &it.PassRedeemedQty, &it.PaidAt, &it.PaymentID); err != nil {
+			&it.DiscountCents, &it.PaidCents, &it.PassRedeemedQty, &it.FreeFlowID, &it.PaidAt, &it.PaymentID); err != nil {
 			return o, nil, nil, nil, err
 		}
 		if it.PaidAt == nil {

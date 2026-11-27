@@ -22,7 +22,7 @@
             <td><strong>{{.Name}}</strong></td>
             <td>{{.Summary}}</td>
             <td>{{.ScopeText}}</td>
-            <td class="mono-num">{{if gt .MinAmountCents 0}}满 {{.MinInput}} 元{{else}}无{{end}}</td>
+            <td class="mono-num">{{if .IsFreeFlow}}<span class="badge bg-info text-dark">先收费后记账</span>{{else if gt .MinAmountCents 0}}满 {{.MinInput}} 元{{else}}无{{end}}</td>
             <td>{{if .AllowStaff}}<span class="badge bg-success">允许</span>{{else}}<span class="badge bg-secondary">仅店长/BOSS</span>{{end}}</td>
             <td>{{if .StackWithMember}}<span class="badge bg-info text-dark">可叠加</span>{{else}}<span class="text-muted small">互斥</span>{{end}}</td>
             <td>
@@ -35,7 +35,8 @@
                 <button class="button button--secondary button--sm" type="button"
                   data-edit-rule="{{.ID}}" data-name="{{.Name}}" data-kind="{{.Kind}}"
                   data-fold="{{.DiscountInput}}" data-fixed="{{.FixedInput}}" data-round="{{.RoundInput}}"
-                  data-scope="{{.Scope}}" data-min="{{.MinInput}}" data-sort="{{.SortOrder}}"
+                  data-scope="{{.Scope}}" data-min="{{.MinInput}}" data-taps="{{.AllowedTaps}}" data-max-unit="{{.MaxUnitInput}}"
+                  data-sort="{{.SortOrder}}"
                   data-staff="{{if .AllowStaff}}1{{else}}0{{end}}"
                   data-stack="{{if .StackWithMember}}1{{else}}0{{end}}"
                   data-active="{{if .Active}}1{{else}}0{{end}}">编辑</button>
@@ -65,6 +66,7 @@
             <option value="fixed">立减金额</option>
             <option value="round_down">抹零</option>
             <option value="comp">全额免单</option>
+            <option value="free_flow">畅饮（先收费后记账）</option>
           </select>
         </div>
         <div class="editor-field">
@@ -72,7 +74,7 @@
           <input class="form-control" id="rl-fold" name="discount_fold" type="text" inputmode="decimal" value="9">
         </div>
         <div class="editor-field">
-          <label class="label" for="rl-fixed">立减金额（元，立减类型用）</label>
+          <label class="label" for="rl-fixed">立减 / 畅饮单人金额（元）</label>
           <input class="form-control" id="rl-fixed" name="fixed_amount" type="text" inputmode="decimal" value="0">
         </div>
         <div class="editor-field">
@@ -90,6 +92,14 @@
         <div class="editor-field">
           <label class="label" for="rl-min">最低消费门槛（元）</label>
           <input class="form-control" id="rl-min" name="min_amount" type="text" inputmode="decimal" value="0">
+        </div>
+        <div class="editor-field">
+          <label class="label" for="rl-taps">畅饮限酒头号（如 1-6 或 1,3,5；留空不限）</label>
+          <input class="form-control" id="rl-taps" name="allowed_taps" type="text" placeholder="如：1-6 或 1,3,5，留空不限">
+        </div>
+        <div class="editor-field">
+          <label class="label" for="rl-max-unit">畅饮单杯价格上限（元，0 不限）</label>
+          <input class="form-control" id="rl-max-unit" name="max_unit" type="text" inputmode="decimal" value="0">
         </div>
         <div class="editor-field">
           <label class="label" for="rl-sort">排序</label>
@@ -252,6 +262,8 @@
         setVal('rl-round', btn.dataset.round);
         setVal('rl-scope', btn.dataset.scope);
         setVal('rl-min', btn.dataset.min);
+        setVal('rl-taps', btn.dataset.taps || '');
+        setVal('rl-max-unit', btn.dataset.maxUnit || '0');
         setVal('rl-sort', btn.dataset.sort);
         setChk('rl-staff', btn.dataset.staff === '1');
         setChk('rl-stack', btn.dataset.stack === '1');

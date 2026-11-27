@@ -180,6 +180,17 @@ func LoadSalesInsights(ctx context.Context, tx pgx.Tx, start, end time.Time) (Sa
 			where p.poured_at >= $1 and p.poured_at < $2
 			group by 1
 			union all
+			select (i.paid_at at time zone 'UTC' + interval '1 hour')::date as day,
+			       'draft'::text as kind,
+			       sum(coalesce(i.paid_cents, i.unit_cents::bigint * i.qty))::bigint as revenue,
+			       0::bigint as cost,
+			       0::bigint as qty
+			from order_items i
+			where i.kind = 'free_flow'
+			  and i.paid_at is not null
+			  and i.paid_at >= $1 and i.paid_at < $2
+			group by 1
+			union all
 			select d.day,
 			       'retail'::text,
 			       sum(d.total_cents)::bigint,
@@ -213,9 +224,17 @@ func LoadSalesInsights(ctx context.Context, tx pgx.Tx, start, end time.Time) (Sa
 			return out, err
 		}
 		if kind == "draft" {
-			draftByDay[day] = t
+			cur := draftByDay[day]
+			cur.Revenue += t.Revenue
+			cur.Cost += t.Cost
+			cur.Qty += t.Qty
+			draftByDay[day] = cur
 		} else {
-			retailByDay[day] = t
+			cur := retailByDay[day]
+			cur.Revenue += t.Revenue
+			cur.Cost += t.Cost
+			cur.Qty += t.Qty
+			retailByDay[day] = cur
 		}
 	}
 	rows.Close()
@@ -335,9 +354,22 @@ func LoadSalesInsights(ctx context.Context, tx pgx.Tx, start, end time.Time) (Sa
 				where s.created_at >= $1 and s.created_at < $2
 			) x
 			group by x.grp
+		), free_flow as (
+			select 'ff:' || coalesce(ff.discount_rule_id::text, ff.rule_name) as grp,
+			       (array_agg(ff.rule_name order by i.paid_at desc, i.id desc))[1] as name,
+			       '人次'::text as unit,
+			       sum(i.qty)::bigint as qty,
+			       sum(coalesce(i.paid_cents, i.unit_cents::bigint * i.qty))::bigint as revenue,
+			       0::bigint as cost
+			from order_items i
+			join order_free_flows ff on ff.id = i.free_flow_id
+			where i.kind = 'free_flow'
+			  and i.paid_at is not null
+			  and i.paid_at >= $1 and i.paid_at < $2
+			group by 1
 		)
 		select name, unit, qty, revenue, cost
-		from (select * from draft union all select * from retail) t
+		from (select * from draft union all select * from retail union all select * from free_flow) t
 		order by revenue desc, qty desc, name, grp
 		limit 10`, start, end)
 	if err != nil {

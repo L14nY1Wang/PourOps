@@ -45,6 +45,13 @@ assert.deepEqual(Array.from(summary), [
   '返 38 积分',
 ]);
 
+const ffOnlySummary = buildPreviewSummary({
+  discount_label: '精酿畅饮畅饮记账2杯',
+  discount_cents: 8000,
+  free_flow_discount_cents: 8000,
+});
+assert.deepEqual(Array.from(ffOnlySummary), ['精酿畅饮畅饮记账2杯']);
+
 // 2. 最小 DOM 垫片验证防抖预览与过期响应丢弃
 class FakeClassList {
   constructor(el) { this.el = el; }
@@ -66,12 +73,14 @@ class FakeNode {
     this.disabled = false;
     this.hidden = false;
     this.children = [];
+    this.attrs = {};
     this.listeners = {};
     this._text = '';
     this.classList = new FakeClassList(this);
   }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  setAttribute() {}
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  click() { (this.listeners.click || []).forEach(fn => fn({ target: this })); }
   appendChild(n) { this.children.push(n); return n; }
   append(...ns) { ns.forEach(n => this.appendChild(n)); }
   replaceChildren(...ns) { this.children = [...ns]; }
@@ -118,6 +127,11 @@ const payBtn = mk('button', 'pay-btn');
 const previewBadges = mk('div', 'preview-badges');
 const previewErr = mk('p', 'preview-err');
 const memberIdInput = mk('input', 'member-id-input');
+const toggleBtn = mk('button', 'toggle-loyalty-panel');
+const toggleState = mk('span', 'toggle-loyalty-state');
+toggleState.textContent = '展开';
+const loyaltyPanel = mk('div', 'loyalty-panel');
+loyaltyPanel.hidden = true;
 const seedEl = mk('script', 'bound-member-json');
 seedEl.textContent = 'null';
 
@@ -172,5 +186,42 @@ resolvers[0].resolve({
 await new Promise(r => setTimeout(r, 10));
 assert.equal(expInput.value, '3800', 'stale preview response must be ignored');
 assert.equal(selTotal.textContent, '¥ 38');
+
+// 3. 优惠面板展开/收起交互与 [hidden] CSS 规则守护
+assert.equal(loyaltyPanel.hidden, true);
+assert.equal(toggleBtn.attrs['aria-expanded'], 'false');
+assert.equal(toggleState.textContent, '展开');
+
+toggleBtn.click();
+assert.equal(loyaltyPanel.hidden, false);
+assert.equal(toggleBtn.attrs['aria-expanded'], 'true');
+assert.equal(toggleState.textContent, '收起');
+
+toggleBtn.click();
+assert.equal(loyaltyPanel.hidden, true);
+assert.equal(toggleBtn.attrs['aria-expanded'], 'false');
+assert.equal(toggleState.textContent, '展开');
+
+const posHtml = fs.readFileSync(path.join(__dirname, '../templates/pos/pos.html'), 'utf8');
+assert.match(posHtml, /\[hidden\]\{display:none!important\}/);
+
+// 4. 畅饮记账按钮文案回归验证
+win.PourOpsPosLoyalty.refresh();
+await new Promise(r => setTimeout(r, 80));
+resolvers[resolvers.length - 1].resolve({
+  ok: true,
+  json: async () => ({
+    pricing: {
+      amount_cents: 0,
+      gross_cents: 8000,
+      discount_cents: 8000,
+      free_flow_discount_cents: 8000,
+      free_flow_cups: 2,
+      discount_label: '精酿畅饮畅饮记账2杯',
+    },
+  }),
+});
+await new Promise(r => setTimeout(r, 10));
+assert.equal(payBtn.textContent, '畅饮记账 2 杯（¥0 · 不关台）');
 
 console.log('pos_loyalty_test.mjs passed');

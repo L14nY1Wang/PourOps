@@ -48,6 +48,7 @@ func (r DiscountRule) DiscountInput() string { return DiscountBPSInput(r.Discoun
 func (r DiscountRule) FixedInput() string    { return platform.MoneyInput(r.FixedCents) }
 func (r DiscountRule) MinInput() string      { return platform.MoneyInput(r.MinAmountCents) }
 func (r DiscountRule) RoundInput() string    { return platform.MoneyInput(r.RoundUnitCents) }
+func (r DiscountRule) MaxUnitInput() string  { return platform.MoneyInput(r.MaxUnitCents) }
 func (p PassPlan) DiscountInput() string     { return DiscountBPSInput(p.DiscountBPS) }
 func (p PassPlan) MaxUnitInput() string      { return platform.MoneyInput(p.MaxUnitCents) }
 
@@ -594,6 +595,11 @@ func (s *Service) DiscountRuleSave(w http.ResponseWriter, r *http.Request) {
 	if roundUnit <= 0 {
 		roundUnit = 100
 	}
+	maxUnit, err := platform.MoneyCents(r.FormValue("max_unit"))
+	if err != nil {
+		platform.RedirectErr(w, r, "/admin/discounts", "畅饮单杯价格上限格式不正确")
+		return
+	}
 	sortOrder, err := platform.ParseSortOrder(r.FormValue("sort_order"))
 	if err != nil {
 		platform.RedirectErr(w, r, "/admin/discounts", err.Error())
@@ -613,6 +619,8 @@ func (s *Service) DiscountRuleSave(w http.ResponseWriter, r *http.Request) {
 		RoundUnitCents:  roundUnit,
 		Scope:           r.FormValue("scope"),
 		MinAmountCents:  minAmount,
+		AllowedTaps:     r.FormValue("allowed_taps"),
+		MaxUnitCents:    maxUnit,
 		AllowStaff:      r.FormValue("allow_staff") == "1",
 		StackWithMember: r.FormValue("stack_with_member") == "1",
 		Active:          active,

@@ -179,6 +179,8 @@
       <p class="qr-note">当前没有在线支付通道，也不会生成二维码。这单按店员人工确认收款记账，请勿让顾客扫任何屏幕收款。</p>
     </div>
   </div>
+  {{else if eq .Pay.Method "free_flow"}}
+  <p class="notice">本单为畅饮出酒记账核销（¥0），已计入酒桶销量与成本，台位继续保持开启。</p>
   {{else}}
   <p class="notice">本单已通过会员储值/月卡/免单结清，无需外部收款。</p>
   {{end}}
