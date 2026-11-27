@@ -328,7 +328,7 @@ func (s *Service) MemberRecharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !res.Replayed && s.bus != nil {
-		s.bus.Publish(r.Context(), event.EventMemberRecharged, platform.MemberSubject(res.MemberName, res.MemberPhone), map[string]any{
+		s.bus.Publish(r.Context(), event.EventMemberRecharged, platform.MemberEventSubject(res.MemberName), map[string]any{
 			"member_id":           res.MemberID,
 			"pay_cents":           res.PayCents,
 			"bonus_cents":         res.BonusCents,
@@ -354,7 +354,7 @@ func (s *Service) MemberIssuePass(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !res.Replayed && s.bus != nil {
-		s.bus.Publish(r.Context(), event.EventPassPurchased, platform.MemberSubject(res.MemberName, res.MemberPhone), map[string]any{
+		s.bus.Publish(r.Context(), event.EventPassPurchased, platform.MemberEventSubject(res.MemberName), map[string]any{
 			"member_id":   res.Pass.MemberID,
 			"pass_id":     res.Pass.ID,
 			"plan_name":   res.Pass.PlanName,

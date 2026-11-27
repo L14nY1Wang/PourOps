@@ -53,6 +53,7 @@ const (
 	OpPassRevoke     = "pass_revoke"
 	OpDiscount       = "discount"
 	OpFreeFlowStart  = "free_flow_start"
+	OpFreeFlowPour   = "free_flow_pour"
 	OpFreeFlowEnd    = "free_flow_end"
 )
 
@@ -82,4 +83,34 @@ func MemberSubject(name, phone string) string {
 		return "会员 · " + n
 	}
 	return "会员 · " + n + " (" + p + ")"
+}
+
+// MemberEventSubject 用于外发 Webhook 主题，脱敏掉完整手机号避免群通知泄密。
+func MemberEventSubject(name string) string {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return "会员"
+	}
+	return "会员 · " + n
+}
+
+// MaskPhone 对手机号做中段脱敏（如 138****8000），供收银台对普通店员展示。
+func MaskPhone(phone string) string {
+	s := strings.TrimSpace(phone)
+	if s == "" {
+		return ""
+	}
+	if len(s) >= 7 {
+		return s[:3] + "****" + s[len(s)-4:]
+	}
+	if len(s) >= 5 {
+		return s[:2] + "**" + s[len(s)-2:]
+	}
+	return "****"
+}
+
+// EscapeLike 转义 PostgreSQL LIKE/ILIKE 模式串中的通配符，配合 ESCAPE '\' 使用。
+func EscapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }

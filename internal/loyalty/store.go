@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +17,8 @@ import (
 
 	"pourops/internal/platform"
 )
+
+const maxMoneyCents = 10_000_000 // 单笔/单规则金额上限 ¥100,000，防止极端输入溢出 int32 列
 
 // ---------- 会员等级 ----------
 
@@ -173,8 +177,8 @@ func SaveDiscountRule(ctx context.Context, pool *pgxpool.Pool, r DiscountRule) (
 	if r.Scope != "all" && r.Scope != "beer" && r.Scope != "retail" {
 		return 0, platform.UserErr("适用范围无效")
 	}
-	if r.MinAmountCents < 0 {
-		return 0, platform.UserErr("门槛金额不能为负")
+	if r.MinAmountCents < 0 || r.MinAmountCents > maxMoneyCents {
+		return 0, platform.UserErr("门槛金额需在 0 到 ¥100,000 之间")
 	}
 	switch r.Kind {
 	case "percent":
@@ -187,8 +191,8 @@ func SaveDiscountRule(ctx context.Context, pool *pgxpool.Pool, r DiscountRule) (
 		r.MaxUnitCents = 0
 		r.StackWithMember = false
 	case "fixed":
-		if r.FixedCents <= 0 {
-			return 0, platform.UserErr("立减金额必须大于 0")
+		if r.FixedCents <= 0 || r.FixedCents > maxMoneyCents {
+			return 0, platform.UserErr("立减金额需在 ¥0.01 到 ¥100,000 之间")
 		}
 		r.DiscountBPS = 10000
 		r.RoundUnitCents = 100
@@ -198,6 +202,9 @@ func SaveDiscountRule(ctx context.Context, pool *pgxpool.Pool, r DiscountRule) (
 	case "round_down":
 		if r.RoundUnitCents <= 0 {
 			r.RoundUnitCents = 100
+		}
+		if r.RoundUnitCents > maxMoneyCents {
+			return 0, platform.UserErr("抹零单位不能超过 ¥100,000")
 		}
 		r.DiscountBPS = 10000
 		r.FixedCents = 0
@@ -211,11 +218,11 @@ func SaveDiscountRule(ctx context.Context, pool *pgxpool.Pool, r DiscountRule) (
 		r.MaxUnitCents = 0
 		r.StackWithMember = false
 	case "free_flow":
-		if r.FixedCents <= 0 {
-			return 0, platform.UserErr("畅饮人均收费必须大于 0")
+		if r.FixedCents <= 0 || r.FixedCents > maxMoneyCents {
+			return 0, platform.UserErr("畅饮收费需在 ¥0.01 到 ¥100,000 之间")
 		}
-		if r.MaxUnitCents < 0 {
-			return 0, platform.UserErr("畅饮单杯价格上限不能为负")
+		if r.MaxUnitCents < 0 || r.MaxUnitCents > maxMoneyCents {
+			return 0, platform.UserErr("畅饮单杯价格上限需在 0 到 ¥100,000 之间")
 		}
 		taps, err := ValidateAllowedTaps(r.AllowedTaps)
 		if err != nil {
@@ -285,7 +292,7 @@ func LoadOrderActiveFreeFlow(ctx context.Context, q platform.Querier, orderID in
 		return nil, nil
 	}
 	sqlStr := `select id, order_id, discount_rule_id, rule_name, unit_price_cents, headcount,
-		total_paid_cents, allowed_taps, max_unit_cents, status, started_at, ended_at, actor, note
+		total_paid_cents, allowed_taps, max_unit_cents, status, started_at, expires_at, ended_at, actor, note
 		from order_free_flows where order_id=$1 and status='active'`
 	if forUpdate {
 		sqlStr += ` for update`
@@ -293,7 +300,7 @@ func LoadOrderActiveFreeFlow(ctx context.Context, q platform.Querier, orderID in
 	var ff FreeFlowSession
 	err := q.QueryRow(ctx, sqlStr, orderID).Scan(
 		&ff.ID, &ff.OrderID, &ff.DiscountRuleID, &ff.RuleName, &ff.UnitPriceCents, &ff.Headcount,
-		&ff.TotalPaidCents, &ff.AllowedTaps, &ff.MaxUnitCents, &ff.Status, &ff.StartedAt, &ff.EndedAt, &ff.Actor, &ff.Note)
+		&ff.TotalPaidCents, &ff.AllowedTaps, &ff.MaxUnitCents, &ff.Status, &ff.StartedAt, &ff.ExpiresAt, &ff.EndedAt, &ff.Actor, &ff.Note)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -429,8 +436,8 @@ func SavePassPlan(ctx context.Context, pool *pgxpool.Pool, p PassPlan) (int64, e
 	if utf8.RuneCountInString(p.Name) > 80 {
 		return 0, platform.UserErr("月卡名称最多 80 字")
 	}
-	if p.PriceCents < 0 {
-		return 0, platform.UserErr("月卡售价不能为负")
+	if p.PriceCents < 0 || p.PriceCents > maxMoneyCents {
+		return 0, platform.UserErr("月卡售价需在 0 到 ¥100,000 之间")
 	}
 	if p.DurationDays < 1 || p.DurationDays > 3650 {
 		return 0, platform.UserErr("有效天数需在 1 到 3650 天之间")
@@ -444,8 +451,8 @@ func SavePassPlan(ctx context.Context, pool *pgxpool.Pool, p PassPlan) (int64, e
 	if p.DailyLimit < 0 || p.DailyLimit > 99 || p.TotalLimit < 0 || p.TotalLimit > 9999 {
 		return 0, platform.UserErr("月卡次数限制超出范围")
 	}
-	if p.MaxML < 0 || p.MaxUnitCents < 0 {
-		return 0, platform.UserErr("杯型和单杯封顶金额不能为负")
+	if p.MaxML < 0 || p.MaxUnitCents < 0 || p.MaxUnitCents > maxMoneyCents {
+		return 0, platform.UserErr("杯型和单杯封顶金额超出合理范围")
 	}
 	if p.CapMode != "pay_diff" && p.CapMode != "block" {
 		return 0, platform.UserErr("超额处理方式无效")
@@ -855,7 +862,7 @@ func MemberSummaryStats(ctx context.Context, pool *pgxpool.Pool) (MemberSummary,
 }
 
 func ListMembers(ctx context.Context, pool *pgxpool.Pool, q string, tierID int64, passFilter string) ([]Member, error) {
-	q = strings.TrimSpace(q)
+	escapedQ := platform.EscapeLike(strings.TrimSpace(q))
 	now := time.Now()
 	bizDay := platform.BusinessDayKey(now)
 	rows, err := pool.Query(ctx, `
@@ -879,11 +886,11 @@ func ListMembers(ctx context.Context, pool *pgxpool.Pool, q string, tierID int64
 			order by mp.expires_at asc, mp.id asc
 			limit 1
 		) ap on true
-		where ($1 = '' or m.name ilike '%'||$1||'%' or m.phone ilike '%'||$1||'%' or m.member_no ilike '%'||$1||'%')
+		where ($1 = '' or m.name ilike '%'||$1||'%' escape '\' or m.phone ilike '%'||$1||'%' escape '\' or m.member_no ilike '%'||$1||'%' escape '\')
 		  and ($2 = 0 or m.tier_id = $2)
 		  and ($5 = '' or ($5 = 'has_pass' and ap.id is not null) or ($5 = 'no_pass' and ap.id is null))
 		order by m.active desc, m.id desc
-		limit 200`, q, tierID, now, bizDay, passFilter)
+		limit 200`, escapedQ, tierID, now, bizDay, passFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -929,9 +936,30 @@ func ListMembers(ctx context.Context, pool *pgxpool.Pool, q string, tierID int64
 	return out, rows.Err()
 }
 
-// SearchMembers 供 POS 会员检索框使用，支持手机号/后四位/姓名/卡号快搜，返回含有效月卡状态的会员快照。
+func hasEnoughSearchQuery(q string) bool {
+	if q == "" {
+		return false
+	}
+	hasNonASCII := false
+	for _, r := range q {
+		if r > unicode.MaxASCII {
+			hasNonASCII = true
+			break
+		}
+	}
+	if hasNonASCII {
+		return utf8.RuneCountInString(q) >= 2
+	}
+	return len(q) >= 4
+}
+
+// SearchMembers 供 POS 会员检索框使用，要求至少 4 位数字/卡号或 2 个非 ASCII 字符，防止全库枚举手机号。
 func SearchMembers(ctx context.Context, pool *pgxpool.Pool, q string, limit int) ([]MemberSnapshot, error) {
 	q = strings.TrimSpace(q)
+	if !hasEnoughSearchQuery(q) {
+		return nil, nil
+	}
+	escapedQ := platform.EscapeLike(q)
 	if limit <= 0 || limit > 30 {
 		limit = 12
 	}
@@ -955,9 +983,9 @@ func SearchMembers(ctx context.Context, pool *pgxpool.Pool, q string, limit int)
 			limit 1
 		) ap on true
 		where m.active
-		  and ($1 = '' or m.phone ilike '%'||$1||'%' or m.name ilike '%'||$1||'%' or m.member_no ilike '%'||$1||'%')
-		order by (btrim(m.phone) = $1) desc, (m.phone like '%'||$1) desc, m.lifetime_spent_cents desc, m.id desc
-		limit $4`, q, now, bizDay, limit)
+		  and (m.phone ilike '%'||$5||'%' escape '\' or m.name ilike '%'||$5||'%' escape '\' or m.member_no ilike '%'||$5||'%' escape '\')
+		order by (btrim(m.phone) = $1) desc, (m.phone like '%'||$5 escape '\') desc, m.lifetime_spent_cents desc, m.id desc
+		limit $4`, q, now, bizDay, limit, escapedQ)
 	if err != nil {
 		return nil, err
 	}
@@ -1235,11 +1263,11 @@ type RechargeResult struct {
 
 // RechargeMember 会员储值充值（本金 + 可选赠金），支持幂等键并同事务记营运流水。
 func RechargeMember(ctx context.Context, pool *pgxpool.Pool, memberID int64, payCents, bonusCents int, payMethod, note, idemKey string) (RechargeResult, error) {
-	if payCents <= 0 {
-		return RechargeResult{}, platform.UserErr("充值实收金额必须大于 0")
+	if payCents <= 0 || payCents > maxMoneyCents {
+		return RechargeResult{}, platform.UserErr("充值实收金额需在 ¥0.01 到 ¥100,000 之间")
 	}
-	if bonusCents < 0 {
-		return RechargeResult{}, platform.UserErr("充值赠金不能为负")
+	if bonusCents < 0 || bonusCents > maxMoneyCents {
+		return RechargeResult{}, platform.UserErr("充值赠金需在 0 到 ¥100,000 之间")
 	}
 	method := normalizeRechargePayMethod(payMethod)
 	if method == "balance" {
@@ -1297,6 +1325,9 @@ func RechargeMember(ctx context.Context, pool *pgxpool.Pool, memberID int64, pay
 	}
 
 	actor := platform.OperationActor(ctx)
+	if int64(balance)+int64(payCents)+int64(bonusCents) > math.MaxInt32 {
+		return RechargeResult{}, platform.UserErr("储值余额超出系统上限")
+	}
 	afterPay := balance + payCents
 	afterBonus := afterPay + bonusCents
 	newPrincipal := principal + payCents
@@ -1353,6 +1384,9 @@ func AdjustMemberBalance(ctx context.Context, pool *pgxpool.Pool, memberID int64
 	if deltaCents == 0 {
 		return platform.UserErr("调账金额不能为 0")
 	}
+	if deltaCents > maxMoneyCents || deltaCents < -maxMoneyCents {
+		return platform.UserErr("单次调账金额不能超过 ¥100,000")
+	}
 	note = strings.TrimSpace(note)
 	if note == "" {
 		return platform.UserErr("人工调整余额必须填写原因备注")
@@ -1373,6 +1407,9 @@ func AdjustMemberBalance(ctx context.Context, pool *pgxpool.Pool, memberID int64
 	}
 	if err != nil {
 		return err
+	}
+	if int64(bal)+int64(deltaCents) > math.MaxInt32 {
+		return platform.UserErr("调整后余额超出系统上限")
 	}
 	newBal := bal + deltaCents
 	if newBal < 0 {
@@ -1776,11 +1813,15 @@ func ApplyCheckoutTx(ctx context.Context, tx pgx.Tx, req CheckoutApplyRequest) e
 			pass.ID, p.PassCupsUsed); err != nil {
 			return err
 		}
+		saved := p.PassQuotaSavedCents
+		if saved <= 0 {
+			saved = p.PassDiscountCents
+		}
 		bizDay := platform.BusinessDayKey(req.Now)
 		if _, err := tx.Exec(ctx, `insert into member_pass_usages
 			(member_pass_id, member_id, order_id, payment_id, business_day, cups, saved_cents)
 			values ($1,$2,$3,$4,$5,$6,$7)`,
-			pass.ID, m.ID, req.OrderID, req.PaymentID, bizDay, p.PassCupsUsed, p.PassDiscountCents); err != nil {
+			pass.ID, m.ID, req.OrderID, req.PaymentID, bizDay, p.PassCupsUsed, saved); err != nil {
 			return err
 		}
 	}
@@ -1830,13 +1871,29 @@ func ApplyCheckoutTx(ctx context.Context, tx pgx.Tx, req CheckoutApplyRequest) e
 		}
 	}
 
-	// 4. 更新会员累计消费、订单数与自动升档（绝不降级手工指定的更高 VIP）
+	// 4. 更新会员累计消费、订单数与自动升档（绝不降级手工指定的更高 VIP；0 元畅饮出酒不计为新消费订单）
 	newLifetime := m.LifetimeSpentCents + p.LifetimeSpentDelta
-	nextTierID := m.TierID
+	nextTierID, err := resolveNextTierTx(ctx, tx, m.TierID, newLifetime)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(ctx, `update members
+		set balance_cents=$2, principal_balance_cents=$3, points=$4,
+		    lifetime_spent_cents=$5,
+		    lifetime_orders=lifetime_orders + case when $7 > 0 then 1 else 0 end,
+		    tier_id=$6, updated_at=now()
+		where id=$1`,
+		m.ID, newBal, newPrincipal, curPoints, newLifetime, nextTierID, p.AmountCents)
+	return err
+}
+
+func resolveNextTierTx(ctx context.Context, tx pgx.Tx, curTierID *int64, newLifetime int64) (*int64, error) {
+	nextTierID := curTierID
 	var curMinSpent int
-	if m.TierID != nil {
-		if err := tx.QueryRow(ctx, `select coalesce(min_spent_cents, 0) from member_tiers where id=$1`, *m.TierID).Scan(&curMinSpent); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
+	if curTierID != nil {
+		if err := tx.QueryRow(ctx, `select coalesce(min_spent_cents, 0) from member_tiers where id=$1`, *curTierID).Scan(&curMinSpent); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
 		}
 	}
 	var bestTierID int64
@@ -1845,18 +1902,51 @@ func ApplyCheckoutTx(ctx context.Context, tx pgx.Tx, req CheckoutApplyRequest) e
 		where active and min_spent_cents <= $1
 		order by min_spent_cents desc, discount_bps asc, id asc limit 1`, newLifetime).Scan(&bestTierID, &bestMinSpent)
 	if err == nil {
-		if m.TierID == nil || bestMinSpent > curMinSpent {
+		if curTierID == nil || bestMinSpent > curMinSpent {
 			nextTierID = &bestTierID
 		}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	return nextTierID, nil
+}
+
+// FreeFlowPurchaseApplyRequest 描述开通畅饮券收费时对绑定会员的累计消费、订单计数、积分与自动升档写入请求。
+type FreeFlowPurchaseApplyRequest struct {
+	PaymentID    int64
+	SpotLabel    string
+	RuleName     string
+	Member       *MemberSnapshot
+	FeeCents     int
+	PointsEarned int
+}
+
+// ApplyFreeFlowPurchaseTx 在单人畅饮收费事务内计入会员累计消费与累计订单(+1)，并发放畅饮券购票积分。
+func ApplyFreeFlowPurchaseTx(ctx context.Context, tx pgx.Tx, req FreeFlowPurchaseApplyRequest) error {
+	if req.Member == nil || req.FeeCents <= 0 {
+		return nil
+	}
+	m := req.Member
+	curPoints := m.Points
+	if req.PointsEarned > 0 {
+		curPoints += req.PointsEarned
+		if _, err := tx.Exec(ctx, `insert into member_point_txns
+			(member_id, kind, delta_points, points_after, payment_id, actor, note)
+			values ($1, 'earn', $2, $3, $4, $5, $6)`,
+			m.ID, req.PointsEarned, curPoints, req.PaymentID, platform.OperationActor(ctx),
+			req.SpotLabel+" 畅饮券 · "+req.RuleName); err != nil {
+			return err
+		}
+	}
+	newLifetime := m.LifetimeSpentCents + int64(req.FeeCents)
+	nextTierID, err := resolveNextTierTx(ctx, tx, m.TierID, newLifetime)
+	if err != nil {
 		return err
 	}
-
 	_, err = tx.Exec(ctx, `update members
-		set balance_cents=$2, principal_balance_cents=$3, points=$4,
-		    lifetime_spent_cents=$5, lifetime_orders=lifetime_orders+1,
-		    tier_id=$6, updated_at=now()
+		set points=$2, lifetime_spent_cents=$3, lifetime_orders=lifetime_orders+1,
+		    tier_id=$4, updated_at=now()
 		where id=$1`,
-		m.ID, newBal, newPrincipal, curPoints, newLifetime, nextTierID)
+		m.ID, curPoints, newLifetime, nextTierID)
 	return err
 }

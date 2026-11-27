@@ -22,7 +22,7 @@
             <td><strong>{{.Name}}</strong></td>
             <td>{{.Summary}}</td>
             <td>{{.ScopeText}}</td>
-            <td class="mono-num">{{if .IsFreeFlow}}<span class="badge bg-info text-dark">先收费后记账</span>{{else if gt .MinAmountCents 0}}满 {{.MinInput}} 元{{else}}无{{end}}</td>
+            <td class="mono-num">{{if .IsFreeFlow}}<span class="badge bg-info text-dark">单人·当日07:00截止</span>{{else if gt .MinAmountCents 0}}满 {{.MinInput}} 元{{else}}无{{end}}</td>
             <td>{{if .AllowStaff}}<span class="badge bg-success">允许</span>{{else}}<span class="badge bg-secondary">仅店长/BOSS</span>{{end}}</td>
             <td>{{if .StackWithMember}}<span class="badge bg-info text-dark">可叠加</span>{{else}}<span class="text-muted small">互斥</span>{{end}}</td>
             <td>
@@ -66,7 +66,7 @@
             <option value="fixed">立减金额</option>
             <option value="round_down">抹零</option>
             <option value="comp">全额免单</option>
-            <option value="free_flow">畅饮（先收费后记账）</option>
+            <option value="free_flow">单人畅饮（先收费后记账 · 当日至次日07:00）</option>
           </select>
         </div>
         <div class="editor-field">
@@ -74,7 +74,7 @@
           <input class="form-control" id="rl-fold" name="discount_fold" type="text" inputmode="decimal" value="9">
         </div>
         <div class="editor-field">
-          <label class="label" for="rl-fixed">立减 / 畅饮单人金额（元）</label>
+          <label class="label" for="rl-fixed">立减 / 单人畅饮收费（元）</label>
           <input class="form-control" id="rl-fixed" name="fixed_amount" type="text" inputmode="decimal" value="0">
         </div>
         <div class="editor-field">

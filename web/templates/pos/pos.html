@@ -591,14 +591,14 @@
         <section class="member-bar" aria-label="订单会员">
           <div id="member-search-box"{{if .Order.Member}} hidden{{end}}>
             <div class="member-search-row">
-              <input class="member-search-input" id="member-search-input" type="search" placeholder="输手机号 / 后4位 / 姓名找会员…" autocomplete="off" aria-label="检索会员">
+              <input class="member-search-input" id="member-search-input" type="search" placeholder="输手机后4位 / 手机号 / 2字以上姓名找会员…" autocomplete="off" aria-label="检索会员">
               <button class="mini" type="button" data-open-member-modal="quick">+ 建档/办卡</button>
               <div class="member-results" id="member-search-results" hidden></div>
             </div>
           </div>
           <div id="member-bound-box"{{if not .Order.Member}} hidden{{end}}>
             <div class="member-bound-top">
-              <strong id="member-bound-name">{{if .Order.Member}}{{.Order.Member.Name}} · {{.Order.Member.Phone}}{{end}}</strong>
+              <strong id="member-bound-name">{{if .Order.Member}}{{.Order.Member.Name}} · {{.BoundMemberPhone}}{{end}}</strong>
               <button class="mini" type="button" id="member-unbind-btn">散客</button>
             </div>
             <p class="member-bound-meta" id="member-bound-meta"></p>
@@ -612,50 +612,30 @@
         {{if .Order.FreeFlow}}
         <section class="freeflow-card" aria-label="畅饮活动">
           <div class="freeflow-head">
-            <strong>{{.Order.FreeFlow.RuleName}} · 畅饮中</strong>
-            <span class="pill pill-ff">{{.Order.FreeFlow.Headcount}}人 · {{.Order.FreeFlow.TotalPaidText}}</span>
+            <strong>{{.Order.FreeFlow.RuleName}} · {{if .Order.FreeFlow.IsExpired}}已到期（截止07:00）{{else}}单人畅饮中{{end}}</strong>
+            <span class="pill pill-ff">单人 · {{.Order.FreeFlow.TotalPaidText}}</span>
           </div>
           <p class="freeflow-meta">
             范围：{{.Order.FreeFlow.RestrictionText}}<br>
-            已记账 {{.Order.FreeFlow.RecordedCups}} 杯（{{.Order.FreeFlow.RecordedML}}ml）· 活动内点酒自动 ¥0
+            有效至 {{.Order.FreeFlow.ExpiresText}}（营业日次日 07:00 截止）<br>
+            已记账 {{.Order.FreeFlow.RecordedCups}} 杯（{{.Order.FreeFlow.RecordedML}}ml）· {{if .Order.FreeFlow.IsExpired}}已过畅饮有效期，后续点酒按原价计费{{else}}活动内点酒自动 ¥0{{end}}
           </p>
           <div class="freeflow-actions">
-            <button class="mini" type="button" id="toggle-ff-add" aria-expanded="false" aria-controls="freeflow-add-form">+ 追加人数</button>
             <form class="form-reset" method="post" action="/pos/order/{{.Order.ID}}/free-flow/end" id="freeflow-end-form" onsubmit="return confirm('确认结束畅饮并清台关单？若篮子里还有未记账/未结账商品，请先点底部记账或结账。')">
               <button class="mini mini-danger" type="submit">结束畅饮并清台</button>
             </form>
           </div>
-          <form class="freeflow-form" id="freeflow-add-form" method="post" action="/pos/order/{{.Order.ID}}/free-flow/add" hidden>
-            <input type="hidden" name="idempotency_key" value="{{$.PayToken}}-ffa">
-            <div class="freeflow-grid">
-              <div>
-                <label for="ff-add-headcount">追加人数</label>
-                <input id="ff-add-headcount" name="headcount" type="number" min="1" max="50" value="1" data-unit-cents="{{.Order.FreeFlow.UnitPriceCents}}">
-              </div>
-              <div>
-                <label for="ff-add-method">收款方式</label>
-                <select id="ff-add-method" name="method">
-                  <option value="qr">扫码</option>
-                  <option value="cash">现金</option>
-                  <option value="card">刷卡</option>
-                  <option value="other">其他</option>
-                </select>
-              </div>
-            </div>
-            <input type="text" name="note" maxlength="200" placeholder="加人备注（选填）">
-            <button class="btn primary small block" type="submit" id="ff-add-submit">收费加人 · {{.Order.FreeFlow.UnitPriceText}}</button>
-          </form>
         </section>
         {{else if .FreeFlowRules}}
         <section class="freeflow-card is-idle" aria-label="畅饮活动">
           <div class="freeflow-head">
-            <span>畅饮活动（先收费再记账）</span>
+            <span>单人畅饮（先收费再记账 · 次日07:00截止）</span>
             <button class="mini" type="button" id="toggle-ff-start" aria-expanded="false" aria-controls="freeflow-start-form">开通畅饮</button>
           </div>
           <form class="freeflow-form" id="freeflow-start-form" method="post" action="/pos/order/{{.Order.ID}}/free-flow/start" hidden>
             <input type="hidden" name="idempotency_key" value="{{$.PayToken}}-ffs">
             <div>
-              <label for="ff-start-rule">选择畅饮方案</label>
+              <label for="ff-start-rule">选择单人畅饮方案</label>
               <select id="ff-start-rule" name="rule_id">
                 {{range $.FreeFlowRules}}
                 <option value="{{.ID}}" data-unit-cents="{{.FixedCents}}" data-restriction="{{.FreeFlowRestrictionText}}">{{.Name}} · {{.FreeFlowRestrictionText}}</option>
@@ -663,23 +643,18 @@
               </select>
             </div>
             <p class="ff-hint" id="ff-start-restriction"></p>
-            <div class="freeflow-grid">
-              <div>
-                <label for="ff-start-headcount">畅饮人数</label>
-                <input id="ff-start-headcount" name="headcount" type="number" min="1" max="50" value="1">
-              </div>
-              <div>
-                <label for="ff-start-method">收款方式</label>
-                <select id="ff-start-method" name="method">
-                  <option value="qr">扫码</option>
-                  <option value="cash">现金</option>
-                  <option value="card">刷卡</option>
-                  <option value="other">其他</option>
-                </select>
-              </div>
+            <p class="ff-hint">仅限单人 · 当日营业日有效（至次日 07:00）· 绑会员时计入消费与积分</p>
+            <div>
+              <label for="ff-start-method">收款方式</label>
+              <select id="ff-start-method" name="method">
+                <option value="qr">扫码</option>
+                <option value="cash">现金</option>
+                <option value="card">刷卡</option>
+                <option value="other">其他</option>
+              </select>
             </div>
             <input type="text" name="note" maxlength="200" placeholder="畅饮备注（选填）">
-            <button class="btn primary small block" type="submit" id="ff-start-submit">收款并开通畅饮</button>
+            <button class="btn primary small block" type="submit" id="ff-start-submit">收款开通单人畅饮</button>
           </form>
         </section>
         {{end}}
@@ -688,7 +663,7 @@
           <input type="hidden" name="idempotency_key" value="{{.PayToken}}">
           <input type="hidden" name="expected_total_cents" id="expected-total-cents" value="">
           <input type="hidden" name="member_id" id="member-id-input" value="{{if .Order.Member}}{{.Order.Member.ID}}{{end}}">
-          <input type="hidden" name="pass_id" id="pass-id-input" value="{{if and .Order.Member .Order.Member.ActivePass}}{{.Order.Member.ActivePass.ID}}{{end}}">
+          <input type="hidden" name="pass_id" id="pass-id-input" value="">
           <input type="hidden" name="discount_rule_id" id="discount-rule-input" value="">
           <div class="basket-head">
             <h2>待结账</h2>
@@ -1028,7 +1003,9 @@
       const pay = document.getElementById('pay-btn');
       if (out && count) {
         const rows = () => Array.from(form.querySelectorAll('.line'));
-        const money = c => '¥ ' + (c % 100 ? (c / 100).toFixed(2) : c / 100);
+        const formatMoney = c => (window.PourOpsPosLoyalty && window.PourOpsPosLoyalty.money)
+          ? window.PourOpsPosLoyalty.money(c)
+          : '¥ ' + (c % 100 ? (c / 100).toFixed(2) : c / 100);
         const sync = () => {
           let cents = 0, n = 0;
           rows().forEach(line => {
@@ -1039,13 +1016,15 @@
             cents += parseInt(line.dataset.amount, 10) || 0;
             n += 1;
           });
-          out.textContent = money(cents);
           count.textContent = String(n);
           const expInput = document.getElementById('expected-total-cents');
-          if (expInput) expInput.value = String(cents);
-          if (pay) {
-            pay.disabled = n === 0;
-            pay.textContent = n === 0 ? '先勾选要结的行' : '结账所选 · ' + money(cents);
+          if (n === 0 || !window.PourOpsPosLoyalty) {
+            out.textContent = formatMoney(cents);
+            if (expInput) expInput.value = String(cents);
+            if (pay) {
+              pay.disabled = n === 0;
+              pay.textContent = n === 0 ? '先勾选要结的行' : '结账所选 · ' + formatMoney(cents);
+            }
           }
           if (window.PourOpsPosLoyalty) window.PourOpsPosLoyalty.refresh();
         };
@@ -1103,7 +1082,7 @@
     if (filterInput) filterInput.addEventListener('input', applyFilter);
 
     // P2-8：POS 结账、加单、改量、畅饮与开台表单防重复提交，pageshow 时自动解锁。
-    const posSubmitSelector = '#pay-form, .tile-form, .spot-form, .spot-group form, #freeflow-start-form, #freeflow-add-form, #freeflow-end-form';
+    const posSubmitSelector = '#pay-form, .tile-form, .spot-form, .spot-group form, #freeflow-start-form, #freeflow-end-form';
     const unlockPosForms = () => {
       document.querySelectorAll('form[data-pos-busy]').forEach(f => {
         delete f.dataset.posBusy;

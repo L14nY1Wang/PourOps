@@ -1288,6 +1288,19 @@
   border-color: rgba(107, 70, 193, .22);
 }
 
+.op-badge--free_flow_start,
+.op-badge--free_flow_pour {
+  background: var(--soft-accent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.op-badge--free_flow_end {
+  background: var(--soft-warning);
+  color: var(--warning-text);
+  border-color: color-mix(in srgb, var(--warning-color) 26%, transparent);
+}
+
 [data-theme="dark"] .op-badge--stock {
   color: #c4b5fd;
   border-color: rgba(196, 181, 253, .24);

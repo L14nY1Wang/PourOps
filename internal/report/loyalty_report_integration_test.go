@@ -67,6 +67,34 @@ func TestLoyaltyReportReconciliationAndOrderRecords(t *testing.T) {
 		t.Fatalf("res = %+v", res)
 	}
 
+	// M3 回归：验证纯包月折扣月卡（无免单杯）的 PassSavedCents 也能从 payments.pass_discount_cents 正确统计
+	discMemberID, err := loyalty.QuickCreateMember(mgrCtx, pool, "折扣卡会员", "13800009999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	discPlanID, err := loyalty.SavePassPlan(mgrCtx, pool, loyalty.PassPlan{
+		Name: "包月9折卡", PriceCents: 9900, DurationDays: 31, Scope: "all", BenefitType: "discount", DiscountBPS: 9000, Active: true, SortOrder: 90,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loyalty.IssuePass(mgrCtx, pool, discMemberID, discPlanID, "cash", "买折扣卡", "ps-disc-1"); err != nil {
+		t.Fatal(err)
+	}
+	ord2, err := pos.EnsureOrder(mgrCtx, pool, "bar-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pos.AddOrderItem(mgrCtx, pool, ord2, "retail", retail, "薯片 原味", 3000, 0); err != nil {
+		t.Fatal(err)
+	}
+	ids2 := unpaidIDs(t, pool, ord2)
+	if _, err := pos.PayItemsWithOptions(mgrCtx, pool, pos.ManualGateway{}, ord2, ids2, pos.PayOptions{
+		MemberID: &discMemberID, UsePass: true, Method: "cash", IdempotencyKey: "pay-disc-pass",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	now := time.Now()
 	start := platform.BusinessDayStart(now)
 	end := start.AddDate(0, 0, 1)
@@ -80,20 +108,21 @@ func TestLoyaltyReportReconciliationAndOrderRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sales.Current.Revenue != 2550 || sales.Retail.Revenue != 2550 || sales.Draft.Revenue != 0 {
-		t.Fatalf("营业额应只统计折后商品净收入 2550（不含充值20000和月卡29900），实际 %+v", sales)
-	}
-	if len(sales.Top) != 2 || sales.Top[0].Revenue+sales.Top[1].Revenue != 2550 {
-		t.Fatalf("商品榜营收合计应与净营业额 2550 严格对账，实际 %+v", sales.Top)
+	// ord1 零售净实收 2550 + ord2 零售 9 折 2700 = 5250
+	if sales.Current.Revenue != 5250 || sales.Retail.Revenue != 5250 || sales.Draft.Revenue != 0 {
+		t.Fatalf("营业额应只统计折后商品净收入 5250（不含充值和月卡预收），实际 %+v", sales)
 	}
 
 	li, err := LoadLoyaltyInsights(mgrCtx, tx, start, end, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if li.DiscountTotal != 6250 || li.PassCupsRedeemed != 1 || li.BalanceConsumedCents != 2550 ||
-		li.ExternalReceivedCents != 0 || li.RechargeCashCents != 20000 || li.RechargeBonusCents != 2000 ||
-		li.PassSalesCashCents != int64(plans[0].PriceCents) || li.TotalCashInflowCents() != 20000+int64(plans[0].PriceCents) {
+	// ord1 免杯让利 5800 + 手工 450 = 6250；ord2 包月折扣让利 300 -> 总让利 6550，月卡共省 6100，免杯 1 杯
+	wantPassSales := int64(plans[0].PriceCents) + 9900
+	if li.DiscountTotal != 6550 || li.PassCupsRedeemed != 1 || li.PassSavedCents != 6100 ||
+		li.BalanceConsumedCents != 2550 || li.ExternalReceivedCents != 2700 ||
+		li.RechargeCashCents != 20000 || li.RechargeBonusCents != 2000 ||
+		li.PassSalesCashCents != wantPassSales || li.TotalCashInflowCents() != 2700+20000+wantPassSales {
 		t.Fatalf("会员预收与优惠统计不对: %+v", li)
 	}
 	_ = tx.Rollback(mgrCtx)
@@ -141,7 +170,9 @@ func TestFreeFlowReportReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pos.StartOrderFreeFlow(ctx, pool, pos.ManualGateway{}, orderID, ruleID, 2, "cash", "", "rep-ff-1", ui.RoleManager); err != nil {
+	if _, err := pos.StartOrderFreeFlow(ctx, pool, pos.ManualGateway{}, orderID, ruleID, pos.FreeFlowStartOptions{
+		Method: "cash", IdempotencyKey: "rep-ff-1", ActorRole: ui.RoleManager,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := pos.AddBeerOrderItem(ctx, pool, orderID, kegID, 330); err != nil {
@@ -177,10 +208,10 @@ func TestFreeFlowReportReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 畅饮收入 20000 计入桶装营业额，2 杯成本 660；零售 3000 成本 1000
-	if sales.Draft.Revenue != 20000 || sales.Draft.Qty != 2 || sales.Draft.Cost != 660 ||
+	// 单人畅饮收入 10000 计入桶装营业额，2 杯成本 660；零售 3000 成本 1000
+	if sales.Draft.Revenue != 10000 || sales.Draft.Qty != 2 || sales.Draft.Cost != 660 ||
 		sales.Retail.Revenue != 3000 || sales.Retail.Cost != 1000 ||
-		sales.Current.Revenue != 23000 || sales.Current.Cost != 1660 {
+		sales.Current.Revenue != 13000 || sales.Current.Cost != 1660 {
 		t.Fatalf("畅饮销售口径不对: %+v", sales)
 	}
 	topRev := int64(0)
@@ -195,7 +226,7 @@ func TestFreeFlowReportReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if posIn.Received != 23000 || posIn.Orders != 1 {
+	if posIn.Received != 13000 || posIn.Orders != 1 {
 		t.Fatalf("POSInsights 不对: %+v", posIn)
 	}
 
@@ -203,17 +234,20 @@ func TestFreeFlowReportReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if li.DiscountTotal != 0 || li.FreeFlowRevenueCents != 20000 || li.FreeFlowCups != 2 || li.ExternalReceivedCents != 23000 {
+	if li.DiscountTotal != 0 || li.FreeFlowRevenueCents != 10000 || li.FreeFlowCups != 2 || li.ExternalReceivedCents != 13000 {
 		t.Fatalf("LoyaltyInsights 畅饮统计不对: %+v", li)
 	}
 	_ = tx.Rollback(ctx)
 
-	recOrd, _, unpaid, _, err := LoadRecordDetail(ctx, pool, orderID)
+	recOrd, checkouts, unpaid, _, err := LoadRecordDetail(ctx, pool, orderID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recOrd.Total != 23000 || recOrd.Paid != 23000 || recOrd.Pending != 0 || recOrd.Discount != 0 ||
-		recOrd.Status != "settled" || len(unpaid) != 0 {
+	if recOrd.Total != 13000 || recOrd.Paid != 13000 || recOrd.Pending != 0 || recOrd.Discount != 0 ||
+		recOrd.Status != "settled" || len(unpaid) != 0 || len(recOrd.FreeFlows) != 1 || recOrd.FreeFlows[0].RecordedCups != 2 {
 		t.Fatalf("畅饮订单审计明细不对: order=%+v unpaid=%d", recOrd, len(unpaid))
+	}
+	if len(checkouts) != 2 || checkouts[1].Payment.EffectiveDiscount() != 0 || checkouts[1].Payment.FreeFlowDiscount != 9000 {
+		t.Fatalf("畅饮付款卡片让利口径不对: %+v", checkouts)
 	}
 }

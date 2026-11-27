@@ -63,11 +63,12 @@ func LoadLoyaltyInsights(ctx context.Context, tx pgx.Tx, start, end, now time.Ti
 	var out LoyaltyInsights
 	err := tx.QueryRow(ctx, `
 		select coalesce(sum(greatest(discount_cents - free_flow_discount_cents, 0)), 0)::bigint,
+		       coalesce(sum(pass_discount_cents), 0)::bigint,
 		       coalesce(sum(balance_paid_cents), 0)::bigint,
 		       coalesce(sum(coalesce(external_paid_cents, amount_cents)), 0)::bigint
 		from payments
 		where created_at >= $1 and created_at < $2`, start, end).
-		Scan(&out.DiscountTotal, &out.BalanceConsumedCents, &out.ExternalReceivedCents)
+		Scan(&out.DiscountTotal, &out.PassSavedCents, &out.BalanceConsumedCents, &out.ExternalReceivedCents)
 	if err != nil {
 		return out, err
 	}
@@ -82,11 +83,10 @@ func LoadLoyaltyInsights(ctx context.Context, tx pgx.Tx, start, end, now time.Ti
 	}
 
 	if err := tx.QueryRow(ctx, `
-		select coalesce(sum(cups), 0)::bigint,
-		       coalesce(sum(saved_cents), 0)::bigint
+		select coalesce(sum(cups), 0)::bigint
 		from member_pass_usages
 		where created_at >= $1 and created_at < $2`, start, end).
-		Scan(&out.PassCupsRedeemed, &out.PassSavedCents); err != nil {
+		Scan(&out.PassCupsRedeemed); err != nil {
 		return out, err
 	}
 

@@ -114,10 +114,32 @@
       return checked ? checked.value : 'qr';
     }
 
+    function syncPassIdInput() {
+      if (!passIdInput) return;
+      const usePass = Boolean(usePassCheck && usePassCheck.checked);
+      passIdInput.value = (usePass && currentMember && currentMember.active_pass)
+        ? String(currentMember.active_pass.id)
+        : '';
+    }
+
+    async function readJSON(resp, fallbackErr) {
+      const text = await resp.text();
+      try {
+        return JSON.parse(text);
+      } catch (e) {
+        return { error: resp.ok ? '登录状态已失效，请刷新页面重试' : fallbackErr };
+      }
+    }
+
+    function hasEnoughQuery(q) {
+      if (!q) return false;
+      const hasNonASCII = /[^\x00-\x7f]/.test(q);
+      return hasNonASCII ? Array.from(q).length >= 2 : q.length >= 4;
+    }
+
     function syncMemberUI(autoCheckPass) {
       const hasMember = Boolean(currentMember && currentMember.id);
       if (memberIdInput) memberIdInput.value = hasMember ? String(currentMember.id) : '';
-      if (passIdInput) passIdInput.value = (hasMember && currentMember.active_pass) ? String(currentMember.active_pass.id) : '';
       if (memberBoundBox) memberBoundBox.hidden = !hasMember;
       if (memberSearchBox) memberSearchBox.hidden = hasMember;
 
@@ -163,6 +185,7 @@
         }
       }
 
+      syncPassIdInput();
       const balRadio = form.querySelector('input[name="method"][value="balance"]');
       if (balRadio) balRadio.disabled = !hasMember;
     }
@@ -229,11 +252,14 @@
       if (previewCtrl) previewCtrl.abort();
       previewCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
 
+      syncPassIdInput();
       const body = new URLSearchParams();
       checkedBoxes.forEach(b => body.append('items', b.value));
       body.set('member_id', memberIdInput ? memberIdInput.value : '');
-      if (passIdInput && passIdInput.value) body.set('pass_id', passIdInput.value);
-      if (usePassCheck && usePassCheck.checked) body.set('use_pass', '1');
+      if (usePassCheck && usePassCheck.checked) {
+        body.set('use_pass', '1');
+        if (passIdInput && passIdInput.value) body.set('pass_id', passIdInput.value);
+      }
       if (usePointsCheck && usePointsCheck.checked) body.set('use_points', '1');
       if (useBalanceCheck && useBalanceCheck.checked) body.set('use_balance', '1');
       if (ruleIdInput && ruleIdInput.value) body.set('discount_rule_id', ruleIdInput.value);
@@ -250,9 +276,9 @@
           body: body.toString(),
           signal: previewCtrl ? previewCtrl.signal : undefined,
         });
-        const data = await resp.json();
+        const data = await readJSON(resp, '算价失败，请核对优惠设置');
         if (seq !== previewSeq) return;
-        if (!resp.ok) {
+        if (!resp.ok || data.error) {
           renderPreviewError(data.error || '算价失败，请核对优惠设置');
           return;
         }
@@ -263,6 +289,7 @@
         renderPreview(data.pricing);
       } catch (err) {
         if (err && err.name === 'AbortError') return;
+        renderPreviewError('算价请求失败，请检查网络后重试');
       }
     }
 
@@ -282,34 +309,38 @@
     async function bindMember(memberID) {
       const body = new URLSearchParams();
       body.set('member_id', memberID ? String(memberID) : '0');
-      const resp = await fetch(`/pos/order/${orderID}/member`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'X-Requested-With': 'fetch',
-          'Accept': 'application/json',
-        },
-        body: body.toString(),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        renderPreviewError(data.error || '绑定会员失败');
-        return;
+      try {
+        const resp = await fetch(`/pos/order/${orderID}/member`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'X-Requested-With': 'fetch',
+            'Accept': 'application/json',
+          },
+          body: body.toString(),
+        });
+        const data = await readJSON(resp, '绑定会员失败');
+        if (!resp.ok || data.error) {
+          renderPreviewError(data.error || '绑定会员失败');
+          return;
+        }
+        currentMember = data.member || null;
+        syncMemberUI(true);
+        closeSearchMenu();
+        if (searchInput) searchInput.value = '';
+        schedulePreview(0);
+      } catch (err) {
+        renderPreviewError('网络错误或登录已失效，请刷新页面重试');
       }
-      currentMember = data.member || null;
-      syncMemberUI(true);
-      closeSearchMenu();
-      if (searchInput) searchInput.value = '';
-      schedulePreview(0);
     }
 
-    function renderSearchResults(list) {
+    function renderSearchResults(list, emptyMsg) {
       if (!searchMenu) return;
       searchMenu.replaceChildren();
       if (!list || list.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'member-result-empty';
-        empty.textContent = '没有匹配的会员，点右侧「+ 建档/办卡」快速开通';
+        empty.textContent = emptyMsg || '没有匹配的会员，点右侧「+ 建档/办卡」快速开通';
         searchMenu.appendChild(empty);
         searchMenu.hidden = false;
         return;
@@ -337,6 +368,10 @@
           closeSearchMenu();
           return;
         }
+        if (!hasEnoughQuery(q)) {
+          renderSearchResults([], '请输入至少 4 位手机号/卡号，或 2 字以上姓名');
+          return;
+        }
         searchTimer = setTimeout(async () => {
           const seq = ++searchSeq;
           if (searchCtrl) searchCtrl.abort();
@@ -345,9 +380,9 @@
             const resp = await fetch(`/pos/members/search?q=${encodeURIComponent(q)}`, {
               signal: searchCtrl ? searchCtrl.signal : undefined,
             });
-            const data = await resp.json();
+            const data = await readJSON(resp, '检索会员失败');
             if (seq !== searchSeq) return;
-            renderSearchResults(data.members || []);
+            renderSearchResults(data.members || [], data.error || '');
           } catch (err) {
             if (err && err.name === 'AbortError') return;
           }
@@ -376,24 +411,22 @@
       });
     }
 
-    // 畅饮先收费开通 / 追加人数折叠与费用预览
+    // 畅饮先收费开通折叠与费用预览（仅限单人）
     const toggleFFStart = document.getElementById('toggle-ff-start');
     const ffStartForm = document.getElementById('freeflow-start-form');
     const ffStartRule = document.getElementById('ff-start-rule');
-    const ffStartCount = document.getElementById('ff-start-headcount');
     const ffStartRestrict = document.getElementById('ff-start-restriction');
     const ffStartSubmit = document.getElementById('ff-start-submit');
     const updateFFStartFee = () => {
-      if (!ffStartRule || !ffStartCount || !ffStartSubmit) return;
+      if (!ffStartRule || !ffStartSubmit) return;
       const opt = ffStartRule.options && ffStartRule.selectedIndex >= 0 ? ffStartRule.options[ffStartRule.selectedIndex] : null;
       const unitCents = opt ? (parseInt(opt.dataset.unitCents, 10) || 0) : 0;
-      const cnt = Math.max(1, parseInt(ffStartCount.value, 10) || 1);
       if (ffStartRestrict) {
         ffStartRestrict.textContent = opt && opt.dataset.restriction ? '适用：' + opt.dataset.restriction : '';
       }
       ffStartSubmit.textContent = unitCents > 0
-        ? `收款 ${money(unitCents * cnt)} 并开通畅饮`
-        : '收款并开通畅饮';
+        ? `收款 ${money(unitCents)} 开通单人畅饮`
+        : '收款开通单人畅饮';
     };
     if (toggleFFStart && ffStartForm) {
       toggleFFStart.addEventListener('click', () => {
@@ -402,34 +435,7 @@
         toggleFFStart.setAttribute('aria-expanded', String(open));
       });
       if (ffStartRule) ffStartRule.addEventListener('change', updateFFStartFee);
-      if (ffStartCount) {
-        ffStartCount.addEventListener('input', updateFFStartFee);
-        ffStartCount.addEventListener('change', updateFFStartFee);
-      }
       updateFFStartFee();
-    }
-
-    const toggleFFAdd = document.getElementById('toggle-ff-add');
-    const ffAddForm = document.getElementById('freeflow-add-form');
-    const ffAddCount = document.getElementById('ff-add-headcount');
-    const ffAddSubmit = document.getElementById('ff-add-submit');
-    const updateFFAddFee = () => {
-      if (!ffAddCount || !ffAddSubmit) return;
-      const unitCents = parseInt(ffAddCount.dataset.unitCents, 10) || 0;
-      const cnt = Math.max(1, parseInt(ffAddCount.value, 10) || 1);
-      if (unitCents > 0) ffAddSubmit.textContent = `收费加人 · ${money(unitCents * cnt)}`;
-    };
-    if (toggleFFAdd && ffAddForm) {
-      toggleFFAdd.addEventListener('click', () => {
-        const open = ffAddForm.hidden;
-        ffAddForm.hidden = !open;
-        toggleFFAdd.setAttribute('aria-expanded', String(open));
-      });
-      if (ffAddCount) {
-        ffAddCount.addEventListener('input', updateFFAddFee);
-        ffAddCount.addEventListener('change', updateFFAddFee);
-      }
-      updateFFAddFee();
     }
 
     // 预设折扣胶囊与自定义切换
@@ -453,6 +459,11 @@
         schedulePreview(0);
       });
     });
+
+    if (usePassCheck) {
+      usePassCheck.addEventListener('change', syncPassIdInput);
+    }
+    form.addEventListener('submit', syncPassIdInput);
 
     [usePassCheck, usePointsCheck, useBalanceCheck, customKind, customScope].forEach(el => {
       if (el) el.addEventListener('change', () => schedulePreview(0));
@@ -578,8 +589,30 @@
               headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'fetch' },
               body: body.toString(),
             });
-            const data = await resp.json();
-            if (!resp.ok) {
+            const data = await readJSON(resp, '操作失败，请重试');
+            if (!resp.ok || data.error) {
+              if (data.member) {
+                currentMember = data.member;
+                syncMemberUI(true);
+                schedulePreview(0);
+                if (mode === 'quick') {
+                  if (quickFields) quickFields.hidden = true;
+                  if (modalIdemInput) modalIdemInput.value = newIdemKey();
+                  const hasRecharge = Boolean(payAmtInput && payAmtInput.value.trim());
+                  if (!hasRecharge && passPlanSelect && passPlanSelect.value) {
+                    if (modalModeInput) modalModeInput.value = 'pass';
+                    if (modalTitle) modalTitle.textContent = `办理/续费月卡 · ${currentMember.name}`;
+                    if (modalSubmitBtn) modalSubmitBtn.textContent = '确认办理月卡';
+                    if (rechargeFields) rechargeFields.hidden = true;
+                    if (passFields) passFields.hidden = false;
+                  } else {
+                    if (modalModeInput) modalModeInput.value = 'recharge';
+                    if (modalTitle) modalTitle.textContent = `储值充值 · ${currentMember.name}`;
+                    if (modalSubmitBtn) modalSubmitBtn.textContent = '确认充值';
+                    if (passFields) passFields.hidden = true;
+                  }
+                }
+              }
               if (modalErr) {
                 modalErr.hidden = false;
                 modalErr.textContent = data.error || '操作失败，请重试';
@@ -610,6 +643,7 @@
     window.PourOpsPosLoyalty = {
       refresh: () => schedulePreview(0),
       getMember: () => currentMember,
+      money,
     };
   }
 

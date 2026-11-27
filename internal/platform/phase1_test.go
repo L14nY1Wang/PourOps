@@ -32,8 +32,8 @@ func TestMigrateExactCountAndChecksumVerification(t *testing.T) {
 			wantCount++
 		}
 	}
-	if wantCount != 15 || wantName == "" {
-		t.Fatalf("expected 15 sql migrations, got %d", wantCount)
+	if wantCount != 16 || wantName == "" {
+		t.Fatalf("expected 16 sql migrations, got %d", wantCount)
 	}
 
 	var gotCount int
@@ -52,6 +52,24 @@ func TestMigrateExactCountAndChecksumVerification(t *testing.T) {
 	defer conn.Release()
 	if err := platform.MigrateOneForTest(context.Background(), conn, wantName, "-- tampered sql"); err == nil {
 		t.Fatalf("expected checksum mismatch error for tampered migration %s", wantName)
+	}
+}
+
+func TestMaskPhoneEscapeLikeAndEventSubject(t *testing.T) {
+	if got := platform.MaskPhone(" 13800138000 "); got != "138****8000" {
+		t.Fatalf("MaskPhone(13800138000) = %q, want 138****8000", got)
+	}
+	if got := platform.MaskPhone("12345"); got != "12**45" {
+		t.Fatalf("MaskPhone(12345) = %q, want 12**45", got)
+	}
+	if got := platform.MaskPhone("123"); got != "****" {
+		t.Fatalf("MaskPhone(123) = %q, want ****", got)
+	}
+	if got := platform.EscapeLike(`a%b_c\d`); got != `a\%b\_c\\d` {
+		t.Fatalf("EscapeLike = %q", got)
+	}
+	if got := platform.MemberEventSubject(" 张三 "); got != "会员 · 张三" {
+		t.Fatalf("MemberEventSubject = %q", got)
 	}
 }
 

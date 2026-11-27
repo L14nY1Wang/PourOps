@@ -100,6 +100,22 @@
         <strong>{{.TotalText}}</strong>
       </div>
     </div>
+    {{if .FreeFlows}}
+    <div class="mt-3 pt-3 border-top">
+      <div class="small text-muted fw-semibold mb-2">单人畅饮会话明细</div>
+      {{range .FreeFlows}}
+      <div class="d-flex flex-wrap gap-2 align-items-center small py-1">
+        <span class="badge bg-info text-dark">单人畅饮 · {{.RuleName}}</span>
+        <span class="badge bg-secondary">{{.StatusText}}</span>
+        <span>实收 <strong>{{.TotalPaidText}}</strong></span>
+        <span class="text-muted">范围：{{.RestrictionText}}</span>
+        <span class="text-muted">时段：<span class="mono-num">{{.StartedText}}</span> → <span class="mono-num">{{.EndedText}}</span>（当日截止 <span class="mono-num">{{.ExpiresText}}</span>）</span>
+        <span>累计出酒 <strong>{{.RecordedCups}}</strong> 杯（{{.RecordedML}}ml · 折合原价 {{.RecordedGrossText}}）</span>
+        {{if .Note}}<span class="text-muted">备注：{{.Note}}</span>{{end}}
+      </div>
+      {{end}}
+    </div>
+    {{end}}
   </div>
 </div>
 {{end}}
@@ -114,7 +130,8 @@
     {{if .Payment.MemberName}}<span class="badge bg-info text-dark">{{.Payment.MemberName}}</span>{{end}}
     {{if .Payment.DiscountLabel}}<span class="badge bg-warning text-dark">{{.Payment.DiscountLabel}}</span>{{end}}
     <span class="spacer"></span>
-    {{if .Payment.HasDiscount}}<span class="text-muted small">原价 {{.Payment.GrossText}} · 省 {{.Payment.DiscountText}}</span>{{end}}
+    {{if .Payment.HasEffectiveDiscount}}<span class="text-muted small">原价 {{.Payment.GrossText}} · 省 {{.Payment.EffectiveDiscountText}}</span>{{end}}
+    {{if gt .Payment.FreeFlowDiscount 0}}<span class="text-muted small">畅饮出酒折合原价 {{.Payment.FreeFlowDiscountText}}</span>{{end}}
     {{if gt .Payment.BalancePaid 0}}<span class="text-muted small">储值 {{.Payment.BalancePaidText}}{{if gt .Payment.ExternalPaid 0}} + 补差 {{.Payment.ExternalPaidText}}{{end}}</span>{{end}}
     {{if gt .Payment.PassCups 0}}<span class="text-muted small">月卡免{{.Payment.PassCups}}杯</span>{{end}}
     {{if or (gt .Payment.PointsSpent 0) (gt .Payment.PointsEarned 0)}}<span class="text-muted small">积分 {{if gt .Payment.PointsSpent 0}}-{{.Payment.PointsSpent}} {{end}}{{if gt .Payment.PointsEarned 0}}+{{.Payment.PointsEarned}}{{end}}</span>{{end}}

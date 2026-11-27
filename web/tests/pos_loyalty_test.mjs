@@ -127,17 +127,33 @@ const payBtn = mk('button', 'pay-btn');
 const previewBadges = mk('div', 'preview-badges');
 const previewErr = mk('p', 'preview-err');
 const memberIdInput = mk('input', 'member-id-input');
+const passIdInput = mk('input', 'pass-id-input');
+const usePassCheck = mk('input', 'use-pass-check');
+const passRow = mk('div', 'loyalty-pass-row');
+const unbindBtn = mk('button', 'member-unbind-btn');
 const toggleBtn = mk('button', 'toggle-loyalty-panel');
 const toggleState = mk('span', 'toggle-loyalty-state');
 toggleState.textContent = '展开';
 const loyaltyPanel = mk('div', 'loyalty-panel');
 loyaltyPanel.hidden = true;
 const seedEl = mk('script', 'bound-member-json');
-seedEl.textContent = 'null';
+seedEl.textContent = JSON.stringify({
+  id: 9,
+  name: '测试会员',
+  phone: '138****8000',
+  balance_cents: 0,
+  points: 0,
+  active_pass: { id: 77, plan_name: '月卡', benefit_type: 'free_quota', remaining_today: 1 },
+});
 
-let resolvers = [];
-const fakeFetch = (url) => new Promise((resolve, reject) => {
-  resolvers.push({ url, resolve, reject });
+let requests = [];
+const mkJSONResp = (ok, obj) => ({
+  ok,
+  text: async () => JSON.stringify(obj),
+  json: async () => obj,
+});
+const fakeFetch = (url, opts) => new Promise((resolve, reject) => {
+  requests.push({ url, body: opts && opts.body ? String(opts.body) : '', resolve, reject });
 });
 
 const win = {
@@ -166,28 +182,32 @@ assert.ok(win.PourOpsPosLoyalty && typeof win.PourOpsPosLoyalty.refresh === 'fun
 
 // 触发两次连续预览请求，让第 2 次先返回（3800），第 1 次后返回（9999）；过期响应必须被丢弃！
 await new Promise(r => setTimeout(r, 80));
-assert.equal(resolvers.length, 1);
+assert.equal(requests.length, 1);
+assert.match(requests[0].body, /pass_id=77/, 'checked pass must send pass_id');
+
+// M1 回归：取消勾选月卡后，pass_id 不得再随预览提交
+usePassCheck.checked = false;
 win.PourOpsPosLoyalty.refresh();
 await new Promise(r => setTimeout(r, 80));
-assert.equal(resolvers.length, 2);
+assert.equal(requests.length, 2);
+assert.doesNotMatch(requests[1].body, /pass_id=/, 'unchecked pass must omit pass_id');
+assert.equal(passIdInput.value, '');
 
-resolvers[1].resolve({
-  ok: true,
-  json: async () => ({ pricing: { amount_cents: 3800, gross_cents: 4500, discount_cents: 700, discount_label: '85折' } }),
-});
+requests[1].resolve(mkJSONResp(true, {
+  pricing: { amount_cents: 3800, gross_cents: 4500, discount_cents: 700, discount_label: '85折' },
+}));
 await new Promise(r => setTimeout(r, 10));
 assert.equal(expInput.value, '3800');
 assert.equal(selTotal.textContent, '¥ 38');
 
-resolvers[0].resolve({
-  ok: true,
-  json: async () => ({ pricing: { amount_cents: 9999, gross_cents: 9999, discount_cents: 0 } }),
-});
+requests[0].resolve(mkJSONResp(true, {
+  pricing: { amount_cents: 9999, gross_cents: 9999, discount_cents: 0 },
+}));
 await new Promise(r => setTimeout(r, 10));
 assert.equal(expInput.value, '3800', 'stale preview response must be ignored');
 assert.equal(selTotal.textContent, '¥ 38');
 
-// 3. 优惠面板展开/收起交互与 [hidden] CSS 规则守护
+// 3. 优惠面板展开/收起交互与 [hidden] CSS 规则与单人畅饮模板守护
 assert.equal(loyaltyPanel.hidden, true);
 assert.equal(toggleBtn.attrs['aria-expanded'], 'false');
 assert.equal(toggleState.textContent, '展开');
@@ -204,24 +224,32 @@ assert.equal(toggleState.textContent, '展开');
 
 const posHtml = fs.readFileSync(path.join(__dirname, '../templates/pos/pos.html'), 'utf8');
 assert.match(posHtml, /\[hidden\]\{display:none!important\}/);
+assert.doesNotMatch(posHtml, /freeflow-add-form/, 'single-person free-flow must not render add-headcount form');
+assert.doesNotMatch(posHtml, /ff-start-headcount/, 'single-person free-flow must not render headcount input');
 
 // 4. 畅饮记账按钮文案回归验证
 win.PourOpsPosLoyalty.refresh();
 await new Promise(r => setTimeout(r, 80));
-resolvers[resolvers.length - 1].resolve({
-  ok: true,
-  json: async () => ({
-    pricing: {
-      amount_cents: 0,
-      gross_cents: 8000,
-      discount_cents: 8000,
-      free_flow_discount_cents: 8000,
-      free_flow_cups: 2,
-      discount_label: '精酿畅饮畅饮记账2杯',
-    },
-  }),
-});
+requests[requests.length - 1].resolve(mkJSONResp(true, {
+  pricing: {
+    amount_cents: 0,
+    gross_cents: 8000,
+    discount_cents: 8000,
+    free_flow_discount_cents: 8000,
+    free_flow_cups: 2,
+    discount_label: '精酿畅饮畅饮记账2杯',
+  },
+}));
 await new Promise(r => setTimeout(r, 10));
 assert.equal(payBtn.textContent, '畅饮记账 2 杯（¥0 · 不关台）');
+
+// 5. L7 回归：bindMember 遇非 JSON 登录跳转页不抛未捕获异常且弹出错误提示
+unbindBtn.click();
+await new Promise(r => setTimeout(r, 10));
+const bindReq = requests[requests.length - 1];
+bindReq.resolve({ ok: true, text: async () => '<html>login</html>' });
+await new Promise(r => setTimeout(r, 10));
+assert.equal(previewErr.hidden, false);
+assert.match(previewErr.textContent, /刷新页面重试/);
 
 console.log('pos_loyalty_test.mjs passed');

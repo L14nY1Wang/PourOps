@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"pourops/internal/loyalty"
 	"pourops/internal/platform"
 	"pourops/internal/pos"
 )
@@ -39,6 +40,53 @@ type RecordsPage struct {
 	NextURL string
 }
 
+type RecordFreeFlow struct {
+	ID                 int64
+	RuleName           string
+	UnitPriceCents     int
+	TotalPaidCents     int
+	AllowedTaps        string
+	MaxUnitCents       int
+	Status             string
+	StartedAt          time.Time
+	ExpiresAt          time.Time
+	EndedAt            *time.Time
+	Actor              string
+	Note               string
+	RecordedCups       int
+	RecordedML         int
+	RecordedGrossCents int64
+}
+
+func (f RecordFreeFlow) TotalPaidText() string { return platform.PriceText(f.TotalPaidCents) }
+func (f RecordFreeFlow) RecordedGrossText() string {
+	return platform.PriceText(int(f.RecordedGrossCents))
+}
+func (f RecordFreeFlow) StartedText() string { return platform.DateTimeText(&f.StartedAt) }
+func (f RecordFreeFlow) ExpiresText() string { return platform.DateTimeText(&f.ExpiresAt) }
+func (f RecordFreeFlow) EndedText() string {
+	if f.EndedAt == nil {
+		return "进行中"
+	}
+	return platform.DateTimeText(f.EndedAt)
+}
+func (f RecordFreeFlow) StatusText() string {
+	if f.Status == "ended" {
+		return "已结束"
+	}
+	if !f.ExpiresAt.IsZero() && !time.Now().Before(f.ExpiresAt) {
+		return "已到期"
+	}
+	return "生效中"
+}
+func (f RecordFreeFlow) RestrictionText() string {
+	return loyalty.DiscountRule{
+		Kind:         "free_flow",
+		AllowedTaps:  f.AllowedTaps,
+		MaxUnitCents: f.MaxUnitCents,
+	}.FreeFlowRestrictionText()
+}
+
 type RecordOrder struct {
 	ID         int64
 	Spot       string
@@ -51,6 +99,7 @@ type RecordOrder struct {
 	Pending    int64
 	MemberName string
 	Status     string
+	FreeFlows  []RecordFreeFlow
 }
 
 func (o RecordOrder) Label() string { return pos.SpotLabel(o.Spot) }
@@ -131,31 +180,40 @@ func (i RecordItem) Detail() string {
 }
 
 type RecordPayment struct {
-	ID            int64
-	Amount        int
-	Gross         int
-	Discount      int
-	BalancePaid   int
-	ExternalPaid  int
-	Items         int
-	Actor         string
-	Method        string
-	DiscountLabel string
-	DiscountNote  string
-	MemberName    string
-	PointsSpent   int
-	PointsEarned  int
-	PassCups      int
-	CreatedAt     time.Time
+	ID               int64
+	Amount           int
+	Gross            int
+	Discount         int
+	FreeFlowDiscount int
+	BalancePaid      int
+	ExternalPaid     int
+	Items            int
+	Actor            string
+	Method           string
+	DiscountLabel    string
+	DiscountNote     string
+	MemberName       string
+	PointsSpent      int
+	PointsEarned     int
+	PassCups         int
+	CreatedAt        time.Time
 }
 
-func (p RecordPayment) AmountText() string       { return platform.PriceText(p.Amount) }
-func (p RecordPayment) GrossText() string        { return platform.PriceText(p.Gross) }
-func (p RecordPayment) DiscountText() string     { return platform.PriceText(p.Discount) }
-func (p RecordPayment) BalancePaidText() string  { return platform.PriceText(p.BalancePaid) }
-func (p RecordPayment) ExternalPaidText() string { return platform.PriceText(p.ExternalPaid) }
-func (p RecordPayment) HasDiscount() bool        { return p.Discount > 0 || p.DiscountLabel != "" }
-func (p RecordPayment) MethodText() string       { return pos.PayMethodLabel(p.Method) }
+func (p RecordPayment) AmountText() string           { return platform.PriceText(p.Amount) }
+func (p RecordPayment) GrossText() string            { return platform.PriceText(p.Gross) }
+func (p RecordPayment) DiscountText() string         { return platform.PriceText(p.Discount) }
+func (p RecordPayment) FreeFlowDiscountText() string { return platform.PriceText(p.FreeFlowDiscount) }
+func (p RecordPayment) EffectiveDiscount() int {
+	return max(0, p.Discount-p.FreeFlowDiscount)
+}
+func (p RecordPayment) EffectiveDiscountText() string {
+	return platform.PriceText(p.EffectiveDiscount())
+}
+func (p RecordPayment) HasEffectiveDiscount() bool { return p.EffectiveDiscount() > 0 }
+func (p RecordPayment) BalancePaidText() string    { return platform.PriceText(p.BalancePaid) }
+func (p RecordPayment) ExternalPaidText() string   { return platform.PriceText(p.ExternalPaid) }
+func (p RecordPayment) HasDiscount() bool          { return p.Discount > 0 || p.DiscountLabel != "" }
+func (p RecordPayment) MethodText() string         { return pos.PayMethodLabel(p.Method) }
 func (p RecordPayment) CreatedText() string {
 	return platform.DateTimeText(&p.CreatedAt)
 }
@@ -210,6 +268,7 @@ var RecordKinds = []RecordOption{
 	{platform.OpPassRevoke, "作废月卡"},
 	{platform.OpDiscount, "人工折扣"},
 	{platform.OpFreeFlowStart, "开通畅饮"},
+	{platform.OpFreeFlowPour, "畅饮出酒"},
 	{platform.OpFreeFlowEnd, "结束畅饮"},
 }
 
@@ -408,7 +467,38 @@ func LoadRecordDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (Record
 	if err != nil {
 		return o, nil, nil, nil, err
 	}
-	prows, err := tx.Query(ctx, `select p.id, p.amount_cents, coalesce(p.gross_cents, p.amount_cents), p.discount_cents,
+	ffRows, err := tx.Query(ctx, `
+		select ff.id, ff.rule_name, ff.unit_price_cents, ff.total_paid_cents,
+		       ff.allowed_taps, ff.max_unit_cents, ff.status,
+		       ff.started_at, ff.expires_at, ff.ended_at, ff.actor, ff.note,
+		       coalesce(sum(oi.qty) filter (where oi.kind='beer' and oi.paid_at is not null), 0)::int,
+		       coalesce(sum(oi.ml * oi.qty) filter (where oi.kind='beer' and oi.paid_at is not null), 0)::int,
+		       coalesce(sum(oi.unit_cents::bigint * oi.qty::bigint) filter (where oi.kind='beer' and oi.paid_at is not null), 0)::bigint
+		from order_free_flows ff
+		left join order_items oi on oi.free_flow_id = ff.id
+		where ff.order_id=$1
+		group by ff.id
+		order by ff.id`, id)
+	if err != nil {
+		return o, nil, nil, nil, err
+	}
+	for ffRows.Next() {
+		var ff RecordFreeFlow
+		if err := ffRows.Scan(&ff.ID, &ff.RuleName, &ff.UnitPriceCents, &ff.TotalPaidCents,
+			&ff.AllowedTaps, &ff.MaxUnitCents, &ff.Status,
+			&ff.StartedAt, &ff.ExpiresAt, &ff.EndedAt, &ff.Actor, &ff.Note,
+			&ff.RecordedCups, &ff.RecordedML, &ff.RecordedGrossCents); err != nil {
+			ffRows.Close()
+			return o, nil, nil, nil, err
+		}
+		o.FreeFlows = append(o.FreeFlows, ff)
+	}
+	ffRows.Close()
+	if err := ffRows.Err(); err != nil {
+		return o, nil, nil, nil, err
+	}
+
+	prows, err := tx.Query(ctx, `select p.id, p.amount_cents, coalesce(p.gross_cents, p.amount_cents), p.discount_cents, p.free_flow_discount_cents,
 		p.balance_paid_cents, coalesce(p.external_paid_cents, p.amount_cents), p.items_count, p.actor, p.method,
 		p.discount_label, p.discount_note, coalesce(m.name, ''), p.points_spent, p.points_earned,
 		coalesce((select sum(u.cups)::int from member_pass_usages u where u.payment_id = p.id), 0), p.created_at
@@ -422,7 +512,7 @@ func LoadRecordDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (Record
 	at := make(map[int64]int)
 	for prows.Next() {
 		var p RecordPayment
-		if err := prows.Scan(&p.ID, &p.Amount, &p.Gross, &p.Discount, &p.BalancePaid, &p.ExternalPaid,
+		if err := prows.Scan(&p.ID, &p.Amount, &p.Gross, &p.Discount, &p.FreeFlowDiscount, &p.BalancePaid, &p.ExternalPaid,
 			&p.Items, &p.Actor, &p.Method, &p.DiscountLabel, &p.DiscountNote, &p.MemberName,
 			&p.PointsSpent, &p.PointsEarned, &p.PassCups, &p.CreatedAt); err != nil {
 			prows.Close()

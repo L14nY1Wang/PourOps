@@ -421,13 +421,13 @@ func (r DiscountRule) Summary() string {
 	case "comp":
 		return "全额免单"
 	case "free_flow":
-		return fmt.Sprintf("畅饮 %s/人（%s）", platform.PriceText(r.FixedCents), r.FreeFlowRestrictionText())
+		return fmt.Sprintf("单人畅饮 %s（当日至次日07:00 · %s）", platform.PriceText(r.FixedCents), r.FreeFlowRestrictionText())
 	default:
 		return r.Name
 	}
 }
 
-// FreeFlowSession 表示某张台位账单正在进行的畅饮会话及已记账杯数进度。
+// FreeFlowSession 表示某张台位账单正在进行的单人畅饮会话（当日营业日至次日 07:00 有效）及已记账杯数进度。
 type FreeFlowSession struct {
 	ID             int64      `json:"id"`
 	OrderID        int64      `json:"order_id"`
@@ -440,6 +440,7 @@ type FreeFlowSession struct {
 	MaxUnitCents   int        `json:"max_unit_cents"`
 	Status         string     `json:"status"` // active | ended
 	StartedAt      time.Time  `json:"started_at"`
+	ExpiresAt      time.Time  `json:"expires_at"`
 	EndedAt        *time.Time `json:"ended_at,omitempty"`
 	Actor          string     `json:"actor"`
 	Note           string     `json:"note"`
@@ -447,13 +448,25 @@ type FreeFlowSession struct {
 	RecordedML     int        `json:"recorded_ml"`
 }
 
-func (f FreeFlowSession) IsActive() bool {
-	return f.ID > 0 && f.Status == "active"
+func (f FreeFlowSession) IsActiveAt(now time.Time) bool {
+	return f.ID > 0 && f.Status == "active" && (f.ExpiresAt.IsZero() || now.Before(f.ExpiresAt))
 }
 
-// CoversBeer 判断指定酒头号与单杯原价是否在本次畅饮会话免费记账范围内。
-func (f FreeFlowSession) CoversBeer(tapNo string, unitCents int) bool {
-	if !f.IsActive() {
+func (f FreeFlowSession) IsExpiredAt(now time.Time) bool {
+	return f.ID > 0 && f.Status == "active" && !f.ExpiresAt.IsZero() && !now.Before(f.ExpiresAt)
+}
+
+func (f FreeFlowSession) IsActive() bool {
+	return f.IsActiveAt(time.Now())
+}
+
+func (f FreeFlowSession) IsExpired() bool {
+	return f.IsExpiredAt(time.Now())
+}
+
+// CoversBeerAt 判断指定时刻下指定酒头号与单杯原价是否在本次畅饮会话免费记账范围内。
+func (f FreeFlowSession) CoversBeerAt(tapNo string, unitCents int, now time.Time) bool {
+	if !f.IsActiveAt(now) {
 		return false
 	}
 	if !MatchesAllowedTaps(f.AllowedTaps, tapNo) {
@@ -463,6 +476,11 @@ func (f FreeFlowSession) CoversBeer(tapNo string, unitCents int) bool {
 		return false
 	}
 	return true
+}
+
+// CoversBeer 判断指定酒头号与单杯原价是否在本次畅饮会话当前免费记账范围内。
+func (f FreeFlowSession) CoversBeer(tapNo string, unitCents int) bool {
+	return f.CoversBeerAt(tapNo, unitCents, time.Now())
 }
 
 func (f FreeFlowSession) RestrictionText() string {
@@ -476,6 +494,7 @@ func (f FreeFlowSession) RestrictionText() string {
 func (f FreeFlowSession) UnitPriceText() string { return platform.PriceText(f.UnitPriceCents) }
 func (f FreeFlowSession) TotalPaidText() string { return platform.PriceText(f.TotalPaidCents) }
 func (f FreeFlowSession) StartedText() string   { return platform.DateTimeText(&f.StartedAt) }
+func (f FreeFlowSession) ExpiresText() string   { return platform.DateTimeText(&f.ExpiresAt) }
 func (f FreeFlowSession) EndedText() string     { return platform.DateTimeText(f.EndedAt) }
 
 // CustomDiscount 表示店长/BOSS 在点餐台临时录入的自定义打折或立减。
@@ -525,6 +544,7 @@ type PricingRequest struct {
 	Lines             []OrderLineInput
 	Member            *MemberSnapshot
 	ActiveFreeFlow    *FreeFlowSession
+	Now               time.Time
 	UsePass           bool
 	PassCupsRequested int // <=0 表示按今日可用配额自动核销符合条件最高价杯
 	Rule              *DiscountRule
@@ -545,6 +565,7 @@ type PricingResult struct {
 	FreeFlowCups          int           `json:"free_flow_cups"`
 	FreeFlowID            *int64        `json:"free_flow_id,omitempty"`
 	PassDiscountCents     int           `json:"pass_discount_cents"`
+	PassQuotaSavedCents   int           `json:"pass_quota_saved_cents"`
 	MemberDiscountCents   int           `json:"member_discount_cents"`
 	ManualDiscountCents   int           `json:"manual_discount_cents"`
 	PointsDiscountCents   int           `json:"points_discount_cents"`
@@ -686,6 +707,11 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		}
 	}
 
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+
 	var res PricingResult
 	res.GrossCents = grossTotal
 	res.DiscountNote = strings.TrimSpace(req.DiscountNote)
@@ -699,10 +725,10 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 	var labels []string
 	isComp := req.Rule != nil && req.Rule.Kind == "comp"
 
-	// 0. 畅饮会话覆盖（活动酒头号与价格上限内的桶装啤酒记账为 ¥0，不浪费月卡当日配额）
-	if req.ActiveFreeFlow != nil && req.ActiveFreeFlow.IsActive() {
+	// 0. 畅饮会话覆盖（活动酒头号与价格上限内的桶装啤酒记账为 ¥0，不浪费月卡当日配额；过次日 07:00 自动失效）
+	if req.ActiveFreeFlow != nil && req.ActiveFreeFlow.IsActiveAt(now) {
 		for i, l := range req.Lines {
-			if l.Kind != "beer" || !req.ActiveFreeFlow.CoversBeer(l.TapNo, l.UnitCents) {
+			if l.Kind != "beer" || !req.ActiveFreeFlow.CoversBeerAt(l.TapNo, l.UnitCents, now) {
 				continue
 			}
 			saved := rems[i]
@@ -770,6 +796,7 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 				lineOut[s.lineIdx].PassRedeemedQty++
 				lineOut[s.lineIdx].PassDiscCents += saved
 				res.PassCupsUsed++
+				res.PassQuotaSavedCents += saved
 				res.PassDiscountCents += saved
 			}
 			if res.PassCupsUsed > 0 {
@@ -966,16 +993,23 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 	// 6. 实付消费攒积分与累计消费额
 	if req.Member != nil && res.AmountCents > 0 {
 		res.LifetimeSpentDelta = int64(res.AmountCents)
-		if cfg.PointsPerYuan > 0 {
-			rateBPS := req.Member.TierPointsRateBPS
-			if req.Member.TierID == nil && rateBPS == 0 {
-				rateBPS = 10000
-			}
-			if rateBPS > 0 {
-				res.PointsEarned = int(int64(res.AmountCents) * int64(cfg.PointsPerYuan) * int64(rateBPS) / 1000000)
-			}
-		}
+		res.PointsEarned = ComputeEarnedPoints(res.AmountCents, req.Member, cfg)
 	}
 
 	return res, nil
+}
+
+// ComputeEarnedPoints 按会员等级积分倍率和门店配置计算实付金额可得积分。
+func ComputeEarnedPoints(amountCents int, member *MemberSnapshot, cfg settings.LoyaltyConfig) int {
+	if member == nil || amountCents <= 0 || cfg.PointsPerYuan <= 0 {
+		return 0
+	}
+	rateBPS := member.TierPointsRateBPS
+	if member.TierID == nil && rateBPS == 0 {
+		rateBPS = 10000
+	}
+	if rateBPS <= 0 {
+		return 0
+	}
+	return int(int64(amountCents) * int64(cfg.PointsPerYuan) * int64(rateBPS) / 1000000)
 }

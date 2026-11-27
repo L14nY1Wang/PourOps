@@ -296,4 +296,71 @@ func TestValidateAllowedTapsAndFreeFlowPricing(t *testing.T) {
 		resNoPass.MemberDiscountCents != 930 || resNoPass.AmountCents != 8370 {
 		t.Fatalf("unexpected FreeFlow no-pass checkout: %+v", resNoPass)
 	}
+
+	// 次日 07:00 营业日截止之后，畅饮会话失效，不再免单
+	ffTimed := *ff
+	ffTimed.StartedAt = now.Add(-2 * time.Hour)
+	ffTimed.ExpiresAt = now.Add(time.Minute)
+	if !ffTimed.IsActiveAt(now) || ffTimed.IsExpiredAt(now) {
+		t.Fatalf("expected active before ExpiresAt")
+	}
+	expiredAt := ffTimed.ExpiresAt
+	if ffTimed.IsActiveAt(expiredAt) || !ffTimed.IsExpiredAt(expiredAt) {
+		t.Fatalf("expected expired at ExpiresAt boundary")
+	}
+	resExpired, err := CalculateCheckout(PricingRequest{
+		Lines:          lines[:1], // 2 杯 3800 = 7600
+		ActiveFreeFlow: &ffTimed,
+		Now:            expiredAt,
+		ActorRole:      ui.RoleStaff,
+		LoyaltyCfg:     settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("CalculateCheckout after FreeFlow expiry failed: %v", err)
+	}
+	if resExpired.FreeFlowCups != 0 || resExpired.FreeFlowDiscountCents != 0 || resExpired.AmountCents != 7600 {
+		t.Fatalf("expired free-flow should charge full price: %+v", resExpired)
+	}
+}
+
+func TestHybridPassQuotaVsDiscountSavedAndPoints(t *testing.T) {
+	now := time.Now()
+	member := &MemberSnapshot{
+		ID:                7,
+		Name:              "混合卡会员",
+		TierPointsRateBPS: 15000,
+		Active:            true,
+		ActivePass: &PassInfo{
+			ID:          21,
+			PlanName:    "混合月卡",
+			Scope:       "all",
+			BenefitType: "hybrid",
+			DailyLimit:  1,
+			DiscountBPS: 9000, // 其余 9 折
+			StartsAt:    now.Add(-time.Hour),
+			ExpiresAt:   now.AddDate(0, 0, 30),
+			Status:      "active",
+		},
+	}
+	lines := []OrderLineInput{
+		{ItemID: 1, Kind: "beer", Name: "世涛", UnitCents: 5000, Qty: 1, ML: 330},
+		{ItemID: 2, Kind: "retail", Name: "坚果", UnitCents: 3000, Qty: 1, ML: 0},
+	}
+	res, err := CalculateCheckout(PricingRequest{
+		Lines:      lines,
+		Member:     member,
+		UsePass:    true,
+		ActorRole:  ui.RoleStaff,
+		LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 5000 免 1 杯（配额省 5000），剩余 3000 打 9 折（包月省 300），总 PassDiscount=5300，QuotaSaved=5000
+	if res.PassQuotaSavedCents != 5000 || res.PassDiscountCents != 5300 || res.AmountCents != 2700 {
+		t.Fatalf("hybrid pass savings mismatch: %+v", res)
+	}
+	if got := ComputeEarnedPoints(12800, member, settings.DefaultLoyaltyConfig()); got != 192 {
+		t.Fatalf("ComputeEarnedPoints(12800, 1.5x) = %d, want 192", got)
+	}
 }
