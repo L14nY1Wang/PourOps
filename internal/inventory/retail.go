@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +57,9 @@ type SaleLine struct {
 	Qty      int
 	NetCents *int
 }
+
+// RetailSaleLine 是 SaleLine 的类型别名，便于 POS 与账务调用方以语义更清晰的名称构造零售销售行。
+type RetailSaleLine = SaleLine
 
 // RetailStats 是零售页顶部的几个数字。
 type RetailStats struct {
@@ -334,8 +338,23 @@ func SellRetail(ctx context.Context, pool *pgxpool.Pool, lines []SaleLine) (int6
 }
 
 // SellRetailTx 在调用方的事务里结账：按固定 ID 升序加锁、扣库存、写订单与明细、记库存流水，并返回跨阈值低库存预警。
-// 售价用传入的单价（点餐单按下单时的价），成本取数据库当前值。
+// 售价用传入的单价（点餐单按下单时的价），成本取数据库当前值；不关联支付单（兼容旧调用与手工测试）。
 func SellRetailTx(ctx context.Context, tx pgx.Tx, lines []SaleLine) (int64, []LowStockItem, error) {
+	return SellRetailWithPaymentTx(ctx, tx, lines, nil)
+}
+
+// SellRetailForPaymentTx 在调用方事务里完成零售结账并关联 POS payment_id，使用 int64 累加金额与成本防溢出。
+func SellRetailForPaymentTx(ctx context.Context, tx pgx.Tx, lines []RetailSaleLine, paymentID *int64, note string) (int64, error) {
+	id, _, err := sellRetailTx(ctx, tx, lines, paymentID, note)
+	return id, err
+}
+
+// SellRetailWithPaymentTx 与 SellRetailForPaymentTx 同源，同时返回低库存预警列表供调用方在 Commit 后发布领域事件。
+func SellRetailWithPaymentTx(ctx context.Context, tx pgx.Tx, lines []SaleLine, paymentID *int64) (int64, []LowStockItem, error) {
+	return sellRetailTx(ctx, tx, lines, paymentID, "")
+}
+
+func sellRetailTx(ctx context.Context, tx pgx.Tx, lines []SaleLine, paymentID *int64, _ string) (int64, []LowStockItem, error) {
 	if len(lines) == 0 {
 		return 0, nil, platform.UserErr("这一单里没有商品")
 	}
@@ -352,6 +371,9 @@ func SellRetailTx(ctx context.Context, tx pgx.Tx, lines []SaleLine) (int64, []Lo
 		if _, seen := needQty[l.Item.ID]; !seen {
 			ids = append(ids, l.Item.ID)
 			reqName[l.Item.ID] = l.Item.Name
+		}
+		if int64(needQty[l.Item.ID])+int64(l.Qty) > math.MaxInt32 {
+			return 0, nil, platform.UserErr("零售商品数量超出上限")
 		}
 		needQty[l.Item.ID] += l.Qty
 	}
@@ -410,16 +432,29 @@ func SellRetailTx(ctx context.Context, tx pgx.Tx, lines []SaleLine) (int64, []Lo
 		price, cost, qty, net int
 	}
 	sold := make([]line, 0, len(lines))
-	var grossTotal, netTotal, cost int
+	var grossTotal, netTotal, costTotal int64
 	for _, l := range lines {
 		s := snaps[l.Item.ID]
-		lineGross := l.Item.PriceCents * l.Qty
+		lineGross := int64(l.Item.PriceCents) * int64(l.Qty)
+		if lineGross > math.MaxInt32 {
+			return 0, nil, platform.UserErr("零售商品金额超出上限")
+		}
 		lineNet := lineGross
 		if l.NetCents != nil {
-			if *l.NetCents < 0 || *l.NetCents > lineGross {
+			if *l.NetCents < 0 || int64(*l.NetCents) > lineGross {
 				return 0, nil, platform.UserErr("零售商品实收金额无效")
 			}
-			lineNet = *l.NetCents
+			lineNet = int64(*l.NetCents)
+		}
+		lineCost := int64(s.cost) * int64(l.Qty)
+		if lineCost > math.MaxInt32 {
+			return 0, nil, platform.UserErr("零售商品成本超出上限")
+		}
+		grossTotal += lineGross
+		netTotal += lineNet
+		costTotal += lineCost
+		if grossTotal > math.MaxInt32 || netTotal > math.MaxInt32 || costTotal > math.MaxInt32 {
+			return 0, nil, platform.UserErr("零售订单金额或成本超出上限")
 		}
 		if _, err := tx.Exec(ctx, `update retail_items
 			set stock = stock - $2,
@@ -431,10 +466,7 @@ func SellRetailTx(ctx context.Context, tx pgx.Tx, lines []SaleLine) (int64, []Lo
 		if s.curStock == 0 {
 			s.curAct = false
 		}
-		sold = append(sold, line{id: l.Item.ID, name: s.name, price: l.Item.PriceCents, cost: s.cost, qty: l.Qty, net: lineNet})
-		grossTotal += lineGross
-		netTotal += lineNet
-		cost += s.cost * l.Qty
+		sold = append(sold, line{id: l.Item.ID, name: s.name, price: l.Item.PriceCents, cost: s.cost, qty: l.Qty, net: int(lineNet)})
 	}
 
 	var low []LowStockItem
@@ -450,11 +482,11 @@ func SellRetailTx(ctx context.Context, tx pgx.Tx, lines []SaleLine) (int64, []Lo
 		}
 	}
 
-	discountTotal := max(grossTotal-netTotal, 0)
+	discountTotal := max(grossTotal-netTotal, int64(0))
 	var saleID int64
-	if err := tx.QueryRow(ctx, `insert into retail_sales (total_cents, cost_cents, gross_cents, discount_cents)
-		values ($1,$2,$3,$4) returning id`,
-		netTotal, cost, grossTotal, discountTotal).Scan(&saleID); err != nil {
+	if err := tx.QueryRow(ctx, `insert into retail_sales (total_cents, cost_cents, gross_cents, discount_cents, payment_id)
+		values ($1,$2,$3,$4,$5) returning id`,
+		int(netTotal), int(costTotal), int(grossTotal), int(discountTotal), paymentID).Scan(&saleID); err != nil {
 		return 0, nil, err
 	}
 	for _, l := range sold {
@@ -470,21 +502,143 @@ func SellRetailTx(ctx context.Context, tx pgx.Tx, lines []SaleLine) (int64, []Lo
 	return saleID, low, nil
 }
 
-// RetailStatsSummary 今日与本月零售营收/成本（按营业日 07:00–次日 07:00 划分，与经营概览同源）。
+// VoidRetailSaleByPaymentTx 冲正指定支付单关联的全部未作废零售销售记录：
+// 锁定 retail_sales 置 voided_at = now()，按 item_id ASC FOR UPDATE 回补库存并写入正向退货流水（幂等）。
+func VoidRetailSaleByPaymentTx(ctx context.Context, tx pgx.Tx, paymentID int64) error {
+	if paymentID <= 0 {
+		return nil
+	}
+	saleRows, err := tx.Query(ctx, `select id from retail_sales
+		where payment_id=$1 and voided_at is null order by id asc for update`, paymentID)
+	if err != nil {
+		return err
+	}
+	var saleIDs []int64
+	for saleRows.Next() {
+		var id int64
+		if err := saleRows.Scan(&id); err != nil {
+			saleRows.Close()
+			return err
+		}
+		saleIDs = append(saleIDs, id)
+	}
+	if err := saleRows.Err(); err != nil {
+		return err
+	}
+	if len(saleIDs) == 0 {
+		return nil
+	}
+
+	if _, err := tx.Exec(ctx, `update retail_sales set voided_at=now() where id = any($1::bigint[])`, saleIDs); err != nil {
+		return err
+	}
+
+	type restoreMove struct {
+		saleID int64
+		itemID int64
+		qty    int
+	}
+	itemRows, err := tx.Query(ctx, `select sale_id, item_id, qty from retail_sale_items
+		where sale_id = any($1::bigint[]) order by id asc`, saleIDs)
+	if err != nil {
+		return err
+	}
+	var moves []restoreMove
+	addByItem := make(map[int64]int64)
+	var itemIDs []int64
+	for itemRows.Next() {
+		var saleID int64
+		var itemID *int64
+		var qty int
+		if err := itemRows.Scan(&saleID, &itemID, &qty); err != nil {
+			itemRows.Close()
+			return err
+		}
+		if itemID == nil || *itemID <= 0 || qty <= 0 {
+			continue
+		}
+		if _, seen := addByItem[*itemID]; !seen {
+			itemIDs = append(itemIDs, *itemID)
+		}
+		addByItem[*itemID] += int64(qty)
+		moves = append(moves, restoreMove{saleID: saleID, itemID: *itemID, qty: qty})
+	}
+	if err := itemRows.Err(); err != nil {
+		return err
+	}
+	if len(itemIDs) == 0 {
+		return nil
+	}
+	sort.Slice(itemIDs, func(i, j int) bool { return itemIDs[i] < itemIDs[j] })
+
+	lockRows, err := tx.Query(ctx, `select id, stock from retail_items
+		where id = any($1::bigint[]) order by id asc for update`, itemIDs)
+	if err != nil {
+		return err
+	}
+	existingStock := make(map[int64]int, len(itemIDs))
+	for lockRows.Next() {
+		var id int64
+		var stock int
+		if err := lockRows.Scan(&id, &stock); err != nil {
+			lockRows.Close()
+			return err
+		}
+		existingStock[id] = stock
+	}
+	if err := lockRows.Err(); err != nil {
+		return err
+	}
+
+	for _, id := range itemIDs {
+		curStock, ok := existingStock[id]
+		if !ok {
+			continue
+		}
+		addQty := addByItem[id]
+		if int64(curStock)+addQty > math.MaxInt32 {
+			return platform.UserErr("退货回补后零售库存超出上限")
+		}
+		if _, err := tx.Exec(ctx, `update retail_items set stock = stock + $2 where id=$1`, id, int(addQty)); err != nil {
+			return err
+		}
+	}
+	for _, m := range moves {
+		if _, ok := existingStock[m.itemID]; !ok {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `insert into retail_moves (item_id, delta, reason, ref_id) values ($1,$2,'退货',$3)`,
+			m.itemID, m.qty, m.saleID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RetailStatsSummary 今日与本月零售营收/成本（按营业日 07:00–次日 07:00 划分，与经营概览同源，排除已作废退单）。
 func RetailStatsSummary(ctx context.Context, pool *pgxpool.Pool) (RetailStats, error) {
 	todayStart := platform.BusinessDayStart(time.Now())
 	tomorrowStart := todayStart.AddDate(0, 0, 1)
 	monthStart := time.Date(todayStart.Year(), todayStart.Month(), 1, platform.BusinessDayStartHour, 0, 0, 0, platform.ReportZone)
 
 	var st RetailStats
+	var todayRev, todayCost, monthRev, monthCost int64
 	err := pool.QueryRow(ctx, `
-		select coalesce(sum(total_cents) filter (where created_at >= $1 and created_at < $2), 0)::int,
-		       coalesce(sum(cost_cents)  filter (where created_at >= $1 and created_at < $2), 0)::int,
-		       coalesce(sum(total_cents) filter (where created_at >= $3 and created_at < $2), 0)::int,
-		       coalesce(sum(cost_cents)  filter (where created_at >= $3 and created_at < $2), 0)::int
+		select coalesce(sum(total_cents) filter (where created_at >= $1 and created_at < $2), 0)::bigint,
+		       coalesce(sum(cost_cents)  filter (where created_at >= $1 and created_at < $2), 0)::bigint,
+		       coalesce(sum(total_cents) filter (where created_at >= $3 and created_at < $2), 0)::bigint,
+		       coalesce(sum(cost_cents)  filter (where created_at >= $3 and created_at < $2), 0)::bigint
 		from retail_sales
-		where created_at >= $3 and created_at < $2`, todayStart, tomorrowStart, monthStart).Scan(&st.TodayRev, &st.TodayCost, &st.MonthRev, &st.MonthCost)
-	return st, err
+		where voided_at is null and created_at >= $3 and created_at < $2`,
+		todayStart, tomorrowStart, monthStart).Scan(&todayRev, &todayCost, &monthRev, &monthCost)
+	if err != nil {
+		return RetailStats{}, err
+	}
+	st.TodayRev = int(todayRev)
+	st.TodayCost = int(todayCost)
+	st.MonthRev = int(monthRev)
+	st.MonthCost = int(monthCost)
+	return st, nil
 }
 
 // ListMoves 某个商品最近的库存流水。

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"pourops/internal/platform"
@@ -34,7 +36,11 @@ type Beer struct {
 	PosterURL  string
 	OnScreen   bool
 	SortOrder  int
+	ArchivedAt *time.Time
 }
+
+func (b Beer) Archived() bool       { return b.ArchivedAt != nil }
+func (b Beer) ArchivedText() string { return platform.TimeText(b.ArchivedAt) }
 
 func (b Beer) Price150Input() string { return platform.MoneyInput(b.Price150) }
 func (b Beer) Price330Input() string { return platform.MoneyInput(b.Price330) }
@@ -115,20 +121,20 @@ func cupPtr(cents int) *int {
 
 const beerCols = `id, no, brewery, name, style, category, abv, ibu, size, price_cents,
 	coalesce(price_150, 0), coalesce(price_330, 0), coalesce(price_500, 0),
-	ut_rating, ut_count, tags, sales_tags, poster_url, on_screen, sort_order`
+	ut_rating, ut_count, tags, sales_tags, poster_url, on_screen, sort_order, archived_at`
 
 func scanBeer(row pgx.Row) (Beer, error) {
 	var b Beer
 	err := row.Scan(&b.ID, &b.No, &b.Brewery, &b.Name, &b.Style, &b.Category, &b.ABV, &b.IBU,
 		&b.Size, &b.PriceCents, &b.Price150, &b.Price330, &b.Price500,
-		&b.UT, &b.UTCount, &b.Tags, &b.SalesTags, &b.PosterURL, &b.OnScreen, &b.SortOrder)
+		&b.UT, &b.UTCount, &b.Tags, &b.SalesTags, &b.PosterURL, &b.OnScreen, &b.SortOrder, &b.ArchivedAt)
 	return b, err
 }
 
 func ListBeers(ctx context.Context, pool *pgxpool.Pool, onScreenOnly bool) ([]Beer, error) {
-	q := `select ` + beerCols + ` from beers`
+	q := `select ` + beerCols + ` from beers where archived_at is null`
 	if onScreenOnly {
-		q += ` where on_screen`
+		q += ` and on_screen`
 	}
 	rows, err := pool.Query(ctx, q+` order by sort_order, no, id`)
 	if err != nil {
@@ -147,9 +153,28 @@ func ListBeers(ctx context.Context, pool *pgxpool.Pool, onScreenOnly bool) ([]Be
 	return out, rows.Err()
 }
 
-// ListScreenBeers 仅查询电视大屏展示的有编号酒款，将 no <> ” 过滤下推至 SQL。
+// ListBeersIncludeArchived 查询全部酒款（包含已归档的退市酒款），未归档优先排前。
+func ListBeersIncludeArchived(ctx context.Context, pool *pgxpool.Pool) ([]Beer, error) {
+	rows, err := pool.Query(ctx, `select `+beerCols+` from beers order by (archived_at is not null), sort_order, no, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Beer
+	for rows.Next() {
+		b, err := scanBeer(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// ListScreenBeers 仅查询电视大屏展示的有编号且未归档酒款，将过滤下推至 SQL。
 func ListScreenBeers(ctx context.Context, pool *pgxpool.Pool) ([]Beer, error) {
-	rows, err := pool.Query(ctx, `select `+beerCols+` from beers where btrim(no) <> '' order by sort_order, no, id`)
+	rows, err := pool.Query(ctx, `select `+beerCols+` from beers where btrim(no) <> '' and archived_at is null order by sort_order, no, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -187,8 +212,17 @@ func SaveBeer(ctx context.Context, q platform.Querier, b Beer) (int64, error) {
 	return SaveBeerWithCategories(ctx, q, b, platform.DefaultBeerCategories)
 }
 
+func mapBeerNoUniqueErr(err error, no string) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "beers_no_uidx" {
+		return platform.UserErrf("号位 %s 已被其他酒款占用，请更换号位或先下架原酒款", no)
+	}
+	return err
+}
+
 // SaveBeerWithCategories 按指定动态分类白名单校验并保存酒款；空分类自动按风格推断。
 func SaveBeerWithCategories(ctx context.Context, q platform.Querier, b Beer, allowed []string, extraAllowed ...string) (int64, error) {
+	b.No = strings.TrimSpace(b.No)
 	b.Brewery = strings.TrimSpace(b.Brewery)
 	b.Name = strings.TrimSpace(b.Name)
 	b.Style = strings.TrimSpace(b.Style)
@@ -222,7 +256,7 @@ func SaveBeerWithCategories(ctx context.Context, q platform.Querier, b Beer, all
 			b.No, b.Brewery, b.Name, b.Style, b.Category, b.ABV, b.IBU, b.Size, b.PriceCents,
 			cupPtr(b.Price150), cupPtr(b.Price330), cupPtr(b.Price500),
 			b.UT, b.UTCount, b.Tags, b.SalesTags, b.PosterURL, b.OnScreen, b.SortOrder).Scan(&b.ID)
-		return b.ID, err
+		return b.ID, mapBeerNoUniqueErr(err, b.No)
 	}
 	tag, err := q.Exec(ctx, `update beers set
 		no=$1, brewery=$2, name=$3, style=$4, category=$5, abv=$6, ibu=$7, size=$8, price_cents=$9,
@@ -233,7 +267,7 @@ func SaveBeerWithCategories(ctx context.Context, q platform.Querier, b Beer, all
 		cupPtr(b.Price150), cupPtr(b.Price330), cupPtr(b.Price500),
 		b.UT, b.UTCount, b.Tags, b.SalesTags, b.PosterURL, b.OnScreen, b.SortOrder, b.ID)
 	if err != nil {
-		return 0, err
+		return 0, mapBeerNoUniqueErr(err, b.No)
 	}
 	if tag.RowsAffected() == 0 {
 		return 0, platform.UserErr("酒款不存在")
@@ -281,10 +315,10 @@ func ToggleBeer(ctx context.Context, pool *pgxpool.Pool, id int64) (bool, error)
 	}
 	defer tx.Rollback(ctx)
 
-	var curOn bool
+	var curOn, archived bool
 	var brewery, name string
-	err = tx.QueryRow(ctx, `select on_screen, coalesce(brewery,''), name from beers where id=$1 for update`, id).
-		Scan(&curOn, &brewery, &name)
+	err = tx.QueryRow(ctx, `select on_screen, archived_at is not null, coalesce(brewery,''), name from beers where id=$1 for update`, id).
+		Scan(&curOn, &archived, &brewery, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, platform.UserErr("酒款不存在")
 	}
@@ -293,6 +327,9 @@ func ToggleBeer(ctx context.Context, pool *pgxpool.Pool, id int64) (bool, error)
 	}
 	on := !curOn
 	if on {
+		if archived {
+			return false, platform.UserErr("该酒款已归档，请先恢复归档并开桶上架后再上屏")
+		}
 		var hasActiveKeg bool
 		if err := tx.QueryRow(ctx, `select exists(select 1 from kegs where beer_id=$1 and tapped_at is not null and finished_at is null)`, id).
 			Scan(&hasActiveKeg); err != nil {
@@ -313,4 +350,88 @@ func ToggleBeer(ctx context.Context, pool *pgxpool.Pool, id int64) (bool, error)
 		return false, err
 	}
 	return on, tx.Commit(ctx)
+}
+
+// ArchiveBeer 软删除归档已退市酒款：保留历史酒桶与营收台账，释放酒头号位并从常规酒单隐藏。
+func ArchiveBeer(ctx context.Context, pool *pgxpool.Pool, id int64) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var brewery, name string
+	var wasOnScreen, archived bool
+	err = tx.QueryRow(ctx, `select coalesce(brewery,''), name, on_screen, archived_at is not null
+		from beers where id=$1 for update`, id).Scan(&brewery, &name, &wasOnScreen, &archived)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return platform.UserErr("酒款不存在")
+	}
+	if err != nil {
+		return err
+	}
+	if archived {
+		return platform.UserErr("该酒款已归档")
+	}
+	var hasActiveKeg bool
+	if err := tx.QueryRow(ctx, `select exists(select 1 from kegs where beer_id=$1 and tapped_at is not null and finished_at is null)`, id).
+		Scan(&hasActiveKeg); err != nil {
+		return err
+	}
+	if hasActiveKeg {
+		return platform.UserErr("该酒款当前有在售酒桶，请先下架结桶后再归档")
+	}
+	var hasUnpaidOrder bool
+	if err := tx.QueryRow(ctx, `select exists(
+		select 1 from order_items oi
+		join kegs k on k.id = oi.ref_id
+		where oi.kind='beer' and oi.paid_at is null and k.beer_id=$1
+	)`, id).Scan(&hasUnpaidOrder); err != nil {
+		return err
+	}
+	if hasUnpaidOrder {
+		return platform.UserErr("该酒款还有未结账 POS 订单占用，请先结清或清理订单后再归档")
+	}
+	if _, err := tx.Exec(ctx, `update beers set archived_at=now(), on_screen=false, no='', updated_at=now() where id=$1`, id); err != nil {
+		return err
+	}
+	if wasOnScreen {
+		if err := platform.LogOperation(ctx, tx, platform.OpScreenOff, platform.BeerSubject(brewery, name), "归档撤屏"); err != nil {
+			return err
+		}
+	}
+	if err := platform.LogOperation(ctx, tx, platform.OpStock, platform.BeerSubject(brewery, name), "归档退市酒款"); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// UnarchiveBeer 恢复已归档的退市酒款到在库酒单（不自动上屏，也不恢复旧号位）。
+func UnarchiveBeer(ctx context.Context, pool *pgxpool.Pool, id int64) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var brewery, name string
+	var archived bool
+	err = tx.QueryRow(ctx, `select coalesce(brewery,''), name, archived_at is not null
+		from beers where id=$1 for update`, id).Scan(&brewery, &name, &archived)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return platform.UserErr("酒款不存在")
+	}
+	if err != nil {
+		return err
+	}
+	if !archived {
+		return platform.UserErr("该酒款未归档")
+	}
+	if _, err := tx.Exec(ctx, `update beers set archived_at=null, updated_at=now() where id=$1`, id); err != nil {
+		return err
+	}
+	if err := platform.LogOperation(ctx, tx, platform.OpStock, platform.BeerSubject(brewery, name), "恢复归档酒款"); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

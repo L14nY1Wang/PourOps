@@ -171,17 +171,44 @@ func TestTapUntapOnlyRealTransitions(t *testing.T) {
 		t.Fatalf("下架撤屏流水 %d 条，应为 1", n)
 	}
 
-	if _, err := catalog.ToggleBeer(ctx, pool, beerID); err != nil {
+	// 下架结桶后应清空酒头号位，且无活跃在售桶时 ToggleBeer 不允许直接重新上屏。
+	afterUntap, err := catalog.GetBeer(ctx, pool, beerID)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if afterUntap.No != "" || afterUntap.OnScreen {
+		t.Fatalf("下架结桶后应清空号位并下屏: no=%q on_screen=%v", afterUntap.No, afterUntap.OnScreen)
+	}
+	if _, err := catalog.ToggleBeer(ctx, pool, beerID); err == nil {
+		t.Fatal("无活跃在售桶时 ToggleBeer 上屏应当被拒绝")
+	} else if _, isUser := platform.UserErrorMessage(err); !isUser {
+		t.Fatalf("ToggleBeer 拒绝无活跃桶应返回 UserErr，实际 %v", err)
+	}
+	if n := ledgerCount(t, pool, platform.OpScreenOn); n != 1 {
+		t.Fatalf("被拒绝的上屏不应写流水: %d", n)
+	}
+
+	// 重新开第 2 桶后，有活跃在售桶时允许 ToggleBeer 自由切下屏/上屏。
+	if err := TapBeer(ctx, pool, beerID, "C5", 20000, 5000); err != nil {
+		t.Fatal(err)
+	}
+	if n := ledgerCount(t, pool, platform.OpTap); n != 2 {
+		t.Fatalf("重开第 2 桶开桶流水 %d 条，应为 2", n)
 	}
 	if n := ledgerCount(t, pool, platform.OpScreenOn); n != 2 {
-		t.Fatalf("上屏流水 %d 条，应为 2", n)
+		t.Fatalf("重开第 2 桶上屏流水 %d 条，应为 2", n)
 	}
-	if _, err := catalog.ToggleBeer(ctx, pool, beerID); err != nil {
-		t.Fatal(err)
+	if on, err := catalog.ToggleBeer(ctx, pool, beerID); err != nil || on {
+		t.Fatalf("有在售桶时 ToggleBeer 下屏失败: on=%v err=%v", on, err)
 	}
 	if n := ledgerCount(t, pool, platform.OpScreenOff); n != 2 {
 		t.Fatalf("下屏流水 %d 条，应为 2", n)
+	}
+	if on, err := catalog.ToggleBeer(ctx, pool, beerID); err != nil || !on {
+		t.Fatalf("有在售桶时 ToggleBeer 上屏失败: on=%v err=%v", on, err)
+	}
+	if n := ledgerCount(t, pool, platform.OpScreenOn); n != 3 {
+		t.Fatalf("上屏流水 %d 条，应为 3", n)
 	}
 }
 
