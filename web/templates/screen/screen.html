@@ -112,6 +112,9 @@
     padding:calc(var(--u) * .085) calc(var(--u) * .102);
     border-radius:clamp(11px,.78vw,16px);
     background:
+      radial-gradient(110% 68% at 0% 0%, rgba(184,107,24,.10), transparent 58%),
+      linear-gradient(160deg,var(--card-hi),var(--card) 58%,var(--card-low));
+    background:
       radial-gradient(110% 68% at 0% 0%, color-mix(in srgb,var(--tone) 11%,transparent), transparent 58%),
       linear-gradient(160deg,var(--card-hi),var(--card) 58%,var(--card-low));
     border:1px solid var(--line);
@@ -121,6 +124,7 @@
   }
   .card::before{
     content:""; position:absolute; left:0; right:0; top:0; height:4px; opacity:.95;
+    background:linear-gradient(90deg,var(--tone) 0%,rgba(184,107,24,.35) 66%,rgba(255,255,255,0) 92%);
     background:linear-gradient(90deg,var(--tone),color-mix(in srgb,var(--tone) 42%,transparent) 66%,transparent 92%);
   }
   @keyframes rise{ from{opacity:0; transform:translateY(10px);} to{opacity:1; transform:none;} }
@@ -191,6 +195,7 @@
     white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
   }
   .style-line .cat{
+    color:var(--ink);
     color:color-mix(in srgb,var(--tone) 56%,#1f1c18); font-weight:750;
   }
   .style-line .cat::before{
@@ -516,6 +521,7 @@
 
       if (s.poster) {
         var art = el('img', 'art');
+        art.referrerPolicy = 'no-referrer';
         art.src = s.poster;
         art.alt = '';
         art.decoding = 'async';
@@ -636,28 +642,41 @@
     if (loadCtrl && typeof loadCtrl.abort === 'function') {
       try { loadCtrl.abort(); } catch (e) {}
     }
-    loadCtrl = (typeof AbortController === 'function') ? new AbortController() : null;
+    loadCtrl = null;
     var i = 0;
     (function attempt() {
       if (seq !== loadSeq) return;
       if (i >= SOURCES.length) { giveUp(); return; }
       var url = SOURCES[i++];
+      var ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+      loadCtrl = ctrl;
+      var timedOut = false;
+      var fetchTimer = null;
+      if (ctrl) {
+        fetchTimer = setTimeout(function () {
+          timedOut = true;
+          try { ctrl.abort(); } catch (e) {}
+        }, 12000);
+      }
       var opts = { cache: 'no-store' };
-      if (loadCtrl) opts.signal = loadCtrl.signal;
+      if (ctrl) opts.signal = ctrl.signal;
       fetch(url, opts)
         .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
         .then(function (json) {
+          if (fetchTimer) { clearTimeout(fetchTimer); fetchTimer = null; }
           if (seq !== loadSeq) return;
           var prevSignature = signature;
           var ok = apply(json);                        /* 先上屏，缓存坏了不影响展示 */
-          if (ok && url === '/api/screen/playlist' && signature !== prevSignature) {
+          if (!ok) throw new Error('bad payload');         /* 结构不对：换下一个源 */
+          if (url === '/api/screen/playlist' && signature !== prevSignature) {
             try { localStorage.setItem(CACHE_KEY, JSON.stringify(json)); } catch (e) {}
           }
-          if (url.indexOf('/api/') !== -1) subscribe();   /* 静态文件没有 SSE */
-          if (!ok) throw new Error('bad payload');         /* 结构不对：换下一个源 */
+          if (url.indexOf('/api/') !== -1) subscribe();   /* 静态文件或坏响应不订阅 SSE */
         })
         .catch(function (err) {
-          if (seq !== loadSeq || (err && err.name === 'AbortError')) return;
+          if (fetchTimer) { clearTimeout(fetchTimer); fetchTimer = null; }
+          if (seq !== loadSeq) return;
+          if (!timedOut && err && err.name === 'AbortError') return;
           attempt();
         });
     })();
@@ -674,6 +693,10 @@
 
   function subscribe() {
     if (es || !('EventSource' in window)) return;
+    if (sseRetry) {
+      clearTimeout(sseRetry);
+      sseRetry = null;
+    }
     try {
       es = new EventSource(EVENTS);
       es.onopen = function () { sseRetryStep = 0; };
@@ -697,12 +720,31 @@
     } catch (e) { es = null; }
   }
 
+  function safeExitFullscreen() {
+    if (typeof document.exitFullscreen === 'function') {
+      try {
+        var p = document.exitFullscreen();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      } catch (e) {}
+    }
+  }
+
+  function safeRequestFullscreen() {
+    var root = document.documentElement;
+    if (root && typeof root.requestFullscreen === 'function') {
+      try {
+        var p = root.requestFullscreen();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      } catch (e) {}
+    }
+  }
+
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && document.fullscreenElement) document.exitFullscreen();
+    if (e.key === 'Escape' && document.fullscreenElement) safeExitFullscreen();
   });
   document.body.addEventListener('dblclick', function () {
-    if (document.fullscreenElement) document.exitFullscreen();
-    else document.documentElement.requestFullscreen();
+    if (document.fullscreenElement) safeExitFullscreen();
+    else safeRequestFullscreen();
   });
 
   /* 本地缓存先上屏，再静默同步 */

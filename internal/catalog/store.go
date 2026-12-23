@@ -108,6 +108,35 @@ func GetCatalogBeer(ctx context.Context, pool *pgxpool.Pool, id int64) (CatalogB
 	return scanCatalogBeer(pool.QueryRow(ctx, `select `+catalogCols+` from beer_catalog where id=$1`, id))
 }
 
+// DeleteCatalogBeer 删除一条历史酒单档案并记录营运流水，返回其原本地/远程酒标路径以便提交后清理孤儿图片。
+func DeleteCatalogBeer(ctx context.Context, pool *pgxpool.Pool, id int64) (string, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+
+	var brewery, name, posterURL string
+	err = tx.QueryRow(ctx, `select brewery, name, poster_url from beer_catalog where id=$1 for update`, id).
+		Scan(&brewery, &name, &posterURL)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", platform.UserErr("历史酒款不存在")
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `delete from beer_catalog where id=$1`, id); err != nil {
+		return "", err
+	}
+	if err := platform.LogOperation(ctx, tx, platform.OpStock, platform.BeerSubject(brewery, name), "删除历史酒单记录"); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(posterURL), nil
+}
+
 // PrepareCatalogBeerWithCategories 统一裁剪文本、校验文字长度与数值字段、补全分类与容量；
 // 是 CSV/JSON/ZIP 导入与后台保存历史酒款的共同入口，任何路径都不能绕过这里的校验。
 func PrepareCatalogBeerWithCategories(c CatalogBeer, allowed []string, extraAllowed ...string) (CatalogBeer, error) {
@@ -415,29 +444,19 @@ func ImportCatalogBeersWithPosters(ctx context.Context, pool *pgxpool.Pool, stor
 	}
 
 	work := slices.Clone(items)
-	for _, it := range work {
-		if strings.TrimSpace(it.Beer.Name) == "" {
-			return ImportResult{}, platform.UserErr("酒款名称不能为空")
-		}
-	}
-
 	type pendingPoster struct {
 		name string
 		data []byte
 	}
 	pendingPosters := make(map[string]pendingPoster)
-	var createdFiles []string
-	createdSet := make(map[string]bool)
-	committed := false
-	defer func() {
-		if !committed && store != nil && len(createdFiles) > 0 {
-			CleanupUnusedPosters(context.WithoutCancel(ctx), pool, store, createdFiles...)
-		}
-	}()
 
-	if store != nil {
-		for i := range work {
-			it := &work[i]
+	// 1) 开启任何数据库事务与磁盘写入前，先完成全部行的字段/图片合法性预检，失败直接返回且零 DB 锁、零磁盘污染。
+	for i := range work {
+		it := &work[i]
+		if strings.TrimSpace(it.Beer.Name) == "" {
+			return ImportResult{}, platform.UserErr("酒款名称不能为空")
+		}
+		if store != nil {
 			switch {
 			case it.Poster != nil && len(it.Poster.Data) > 0:
 				name, savedURL, err := store.prepareDedupPoster(it.Poster.Data)
@@ -453,15 +472,32 @@ func ImportCatalogBeersWithPosters(ctx context.Context, pool *pgxpool.Pool, stor
 				it.Beer.PosterURL = ""
 			}
 		}
+
+		// 预检静态字段约束（名称、文字长度、酒标 URL、数值范围、成本/售价非负等）；分类保留 P2-17 历史备份兼容。
+		checkItem := *it
+		if checkItem.Mask.Category {
+			checkItem.Beer.Category = resolveImportCategory(checkItem.Beer.Category, checkItem.Beer.Style, allowed, "")
+		}
+		candidate := ApplyCatalogMergeWithCategories(CatalogBeer{CapacityML: DefaultCapacityML, Tags: []string{}}, checkItem, allowed)
+		var extraCat []string
+		if candidate.Category != "" {
+			extraCat = []string{candidate.Category}
+		}
+		if _, err := PrepareCatalogBeerWithCategories(candidate, allowed, extraCat...); err != nil {
+			return ImportResult{}, err
+		}
 	}
 
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return ImportResult{}, err
-	}
-	defer tx.Rollback(ctx)
+	var createdFiles []string
+	createdSet := make(map[string]bool)
+	committed := false
+	defer func() {
+		if !committed && store != nil && len(createdFiles) > 0 {
+			CleanupUnusedPosters(context.WithoutCancel(ctx), pool, store, createdFiles...)
+		}
+	}()
 
-	// 先按 URL 升序拿全量酒标咨询锁，再落盘新文件并更新 beer_catalog，与 SaveBeer/CleanupUnusedPosters 保持同一锁序。
+	// 2) 按 URL 升序先在事务外将合法新酒标落盘（fsync 不占用 Postgres 连接与咨询锁）。
 	lockSet := make(map[string]struct{})
 	for _, it := range work {
 		if IsLocalPosterURL(it.Beer.PosterURL) {
@@ -473,11 +509,6 @@ func ImportCatalogBeersWithPosters(ctx context.Context, pool *pgxpool.Pool, stor
 		lockURLs = append(lockURLs, u)
 	}
 	slices.Sort(lockURLs)
-	for _, u := range lockURLs {
-		if err := LockPosterURLTx(ctx, tx, u); err != nil {
-			return ImportResult{}, err
-		}
-	}
 	if store != nil {
 		for _, u := range lockURLs {
 			if p, ok := pendingPosters[u]; ok {
@@ -486,6 +517,33 @@ func ImportCatalogBeersWithPosters(ctx context.Context, pool *pgxpool.Pool, stor
 					return ImportResult{}, err
 				}
 				if created {
+					createdFiles = append(createdFiles, u)
+					createdSet[u] = true
+				}
+			}
+		}
+	}
+
+	// 3) 开启短事务：按升序拿酒标咨询锁并快速复核文件在场（防极端并发清理），随后落库 beer_catalog。
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	for _, u := range lockURLs {
+		if err := LockPosterURLTx(ctx, tx, u); err != nil {
+			return ImportResult{}, err
+		}
+	}
+	if store != nil {
+		for _, u := range lockURLs {
+			if p, ok := pendingPosters[u]; ok && !store.Exists(u) {
+				created, err := store.persistPoster(p.name, p.data, true)
+				if err != nil {
+					return ImportResult{}, err
+				}
+				if created && !createdSet[u] {
 					createdFiles = append(createdFiles, u)
 					createdSet[u] = true
 				}

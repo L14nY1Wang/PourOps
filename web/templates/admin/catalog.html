@@ -1,0 +1,128 @@
+{{define "content"}}
+<div class="page-heading">
+  <div>
+    <h1 class="page-title mb-0">历史酒单</h1>
+    <p>管理门店沉淀的历史酒款档案与本地酒标存储；支持按关键词清理冗余记录或导出纯文本备份。</p>
+  </div>
+  <div class="heading-actions">
+    <form class="inline-form" method="post" action="/admin/catalog/cleanup-posters" data-confirm="扫描并清理本地目录中超过 5 分钟且未被在售或历史酒单引用的孤儿酒标文件？">
+      <button class="button button--secondary" type="submit"><i class="bi bi-eraser" aria-hidden="true"></i>清理孤儿酒标</button>
+    </form>
+    {{if and .Me .Me.IsBoss}}
+    <a class="button button--secondary" href="/admin/settings/catalog/export?format=json"><i class="bi bi-filetype-json" aria-hidden="true"></i>导出 JSON</a>
+    <a class="button button--secondary" href="/admin/settings/catalog/export?format=csv"><i class="bi bi-filetype-csv" aria-hidden="true"></i>导出 CSV</a>
+    <a class="button button--primary" href="/admin/settings/catalog/export?format=zip"><i class="bi bi-file-earmark-zip" aria-hidden="true"></i>导出压缩包 (.zip)</a>
+    {{end}}
+  </div>
+</div>
+
+<div class="stats-grid">
+  <div class="card stat-card stat-card--ink">
+    <div class="stat-top"><span>历史酒款总数</span><i class="bi bi-journal-bookmark" aria-hidden="true"></i></div>
+    <strong class="stat-value">{{.TotalCount}}</strong>
+    <div class="stat-meta">供进货搜索自动补全与迁移备份</div>
+  </div>
+  <div class="card stat-card">
+    <div class="stat-top"><span>本地酒标文件</span><i class="bi bi-images stat-icon--amber" aria-hidden="true"></i></div>
+    <strong class="stat-value">{{.PosterStats.Count}}</strong>
+    <div class="stat-meta">当前占用磁盘 <strong>{{.PosterStats.SizeText}}</strong></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-body">
+    <div class="bar">
+      <form class="d-flex flex-wrap gap-2 align-items-center" method="get" action="/admin/catalog">
+        <input class="form-control" style="width:240px" type="search" name="q" value="{{.Q}}" placeholder="搜索厂牌 / 酒名 / 风格 / 风味词">
+        <select class="form-select" style="width:auto" name="category" aria-label="按酒款分类筛选">
+          <option value="">全部分类</option>
+          {{$cur := .Category}}
+          {{range .Categories}}
+          <option value="{{.Value}}"{{if eq .Value $cur}} selected{{end}}>{{.Label}}</option>
+          {{end}}
+        </select>
+        <button class="button button--secondary" type="submit">筛选</button>
+        {{if or .Q .Category}}<a class="button button--tertiary button--sm" href="/admin/catalog">清空筛选</a>{{end}}
+      </form>
+      <div class="spacer text-muted small">当前展示 <strong>{{len .Items}}</strong> 款</div>
+    </div>
+
+    {{if .Items}}
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0">
+        <thead class="table-light">
+          <tr>
+            <th scope="col">酒款</th>
+            <th scope="col">风格与分类</th>
+            <th scope="col">参数</th>
+            <th scope="col">参考桶规 / 进价</th>
+            <th scope="col">参考杯价</th>
+            <th class="num" scope="col">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+        {{range .Items}}
+          <tr>
+            <td>
+              <div class="d-flex align-items-center gap-2">
+                {{if .PosterURL}}
+                <img src="{{.PosterURL}}" alt="" width="36" height="36" class="rounded object-fit-cover flex-shrink-0" loading="lazy" referrerpolicy="no-referrer">
+                {{end}}
+                <div>
+                  <strong>{{.Name}}</strong>
+                  {{if .Brewery}}<div class="text-muted small">{{.Brewery}}</div>{{end}}
+                </div>
+              </div>
+            </td>
+            <td>
+              {{if .CategoryName}}<span class="badge bg-light text-dark">{{.CategoryName}}</span>{{end}}
+              {{if .Style}}<div class="text-muted small">{{.Style}}</div>{{end}}
+            </td>
+            <td class="small mono-num">
+              {{if .ABVInput}}ABV {{.ABVInput}}%{{else}}—{{end}}
+              {{if .IBUInput}} · IBU {{.IBUInput}}{{end}}
+              {{if .UTInput}}<div>UT {{.UTInput}}{{if .UTCountInput}} ({{.UTCountInput}}){{end}}</div>{{end}}
+            </td>
+            <td class="small mono-num">
+              {{.CapacityML}}ml{{if .CostInput}} · ¥{{.CostInput}}{{end}}
+            </td>
+            <td class="small mono-num">
+              {{if .Price150Input}}150ml ¥{{.Price150Input}} {{end}}
+              {{if .Price330Input}}330ml ¥{{.Price330Input}} {{end}}
+              {{if .Price500Input}}500ml ¥{{.Price500Input}}{{end}}
+              {{if and (not .Price150Input) (not .Price330Input) (not .Price500Input)}}—{{end}}
+            </td>
+            <td class="num">
+              <form class="inline-form" method="post" action="/admin/catalog/{{.ID}}/delete" data-confirm="确认从历史酒单删除「{{if .Brewery}}{{.Brewery}} · {{end}}{{.Name}}」？不会影响在售酒单和历史订单。">
+                <button class="button button--danger-soft button--sm" type="submit">删除</button>
+              </form>
+            </td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <div class="empty-state">
+      <i class="bi bi-journal-bookmark" aria-hidden="true"></i>
+      <p>暂无匹配的历史酒款记录</p>
+    </div>
+    {{end}}
+  </div>
+</div>
+{{end}}
+
+{{define "scripts"}}
+<script>
+(() => {
+  document.addEventListener('submit', ev => {
+    const form = ev.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const msg = form.getAttribute('data-confirm');
+    if (msg && !window.confirm(msg)) {
+      ev.preventDefault();
+    }
+  }, true);
+})();
+</script>
+{{end}}

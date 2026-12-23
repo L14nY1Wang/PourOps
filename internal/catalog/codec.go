@@ -136,7 +136,7 @@ type PreparedZIPArchive struct {
 	now       time.Time
 }
 
-func (p *PreparedZIPArchive) WriteTo(w io.Writer) error {
+func (p *PreparedZIPArchive) WriteArchive(w io.Writer) error {
 	zw := zip.NewWriter(w)
 	for _, asset := range p.assets {
 		_, f, _, ok := p.posters.Open(asset.posterURL)
@@ -233,7 +233,7 @@ func (c ZIPCodec) EncodeTo(w io.Writer, items []CatalogBeer, brand string, now t
 	if err != nil {
 		return err
 	}
-	return prepared.WriteTo(w)
+	return prepared.WriteArchive(w)
 }
 
 func (c ZIPCodec) Encode(items []CatalogBeer, brand string, now time.Time) ([]byte, error) {
