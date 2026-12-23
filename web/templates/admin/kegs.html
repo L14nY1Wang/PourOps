@@ -20,7 +20,7 @@
   <div class="card stat-card">
     <div class="stat-top"><span>在售桶投入 / 回收</span><i class="bi bi-cash-coin stat-icon--success" aria-hidden="true"></i></div>
     <strong class="stat-value">{{.KegSummary.ActiveRevenueText}} <small class="analytics-share-sub">回收 {{.KegSummary.ActiveRecoveryText}}</small></strong>
-    <div class="stat-meta">在售 {{.KegSummary.ActiveCount}} 桶进价 <strong>{{.KegSummary.ActiveCostText}}</strong>{{if gt .KegSummary.ActiveGapCents 0}} · 距回本差 <strong>{{.KegSummary.ActiveGapText}}</strong>{{end}}{{if gt .KegSummary.StockCostCents 0}} · 待开 {{.KegSummary.UntappedCount}} 桶（<strong>{{.KegSummary.StockCostText}}</strong>）{{end}}{{if gt .KegSummary.ActiveUncostedCount 0}}（不含 {{.KegSummary.ActiveUncostedCount}} 桶待填成本）{{end}}</div>
+    <div class="stat-meta">在售 {{.KegSummary.ActiveCount}} 桶进价 <strong>{{.KegSummary.ActiveCostText}}</strong>{{if gt .KegSummary.ActiveGapCents 0}} · 距回本差 <strong>{{.KegSummary.ActiveGapText}}</strong>{{end}}{{if gt .KegSummary.StockCostCents 0}} · 在库待开 {{.KegSummary.UntappedCount}} 桶（<strong>{{.KegSummary.StockCostText}}</strong>）{{end}}{{if gt .KegSummary.ActiveUncostedCount 0}}（不含 {{.KegSummary.ActiveUncostedCount}} 桶待填成本）{{end}}</div>
   </div>
   <div class="card stat-card">
     <div class="stat-top"><span>已下架桶盈利分布</span><i class="bi bi-clipboard-data stat-icon--purple" aria-hidden="true"></i></div>
