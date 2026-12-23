@@ -401,8 +401,38 @@ func (s *Service) MemberRevokePass(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	passID, _ := strconv.ParseInt(r.PathValue("passID"), 10, 64)
 	back := memberBackURL(id)
-	if err := RevokePass(r.Context(), s.pool, id, passID, r.FormValue("note")); err != nil {
+
+	mode := strings.ToLower(strings.TrimSpace(r.FormValue("refund_mode")))
+	refundCents := -1 // auto: 默认按未核销余值退
+	switch mode {
+	case "", "auto":
+		refundCents = -1
+	case "none":
+		refundCents = 0
+	case "custom":
+		rawYuan := strings.TrimSpace(r.FormValue("refund_yuan"))
+		if rawYuan == "" {
+			platform.RedirectErr(w, r, back, "请输入自定义退款金额")
+			return
+		}
+		c, err := platform.MoneyCents(rawYuan)
+		if err != nil {
+			platform.RedirectErr(w, r, back, "退款金额格式不正确："+err.Error())
+			return
+		}
+		refundCents = c
+	default:
+		platform.RedirectErr(w, r, back, "不支持的退卡退款模式")
+		return
+	}
+
+	refunded, err := RefundPassForMember(r.Context(), s.pool, id, passID, refundCents, r.FormValue("note"))
+	if err != nil {
 		redirectUserErr(w, r, back, "作废月卡失败", err)
+		return
+	}
+	if refunded > 0 {
+		platform.RedirectMsg(w, r, back, fmt.Sprintf("月卡已作废，已处理退款 %s", platform.PriceText(refunded)))
 		return
 	}
 	platform.RedirectMsg(w, r, back, "月卡已作废")
@@ -505,45 +535,49 @@ func (s *Service) PassPlanSave(w http.ResponseWriter, r *http.Request) {
 	if daysPtr != nil {
 		days = *daysPtr
 	}
-	dailyPtr, err := platform.ParseStrictInt(r.FormValue("daily_limit"), "每日限杯", 0, 99)
-	if err != nil {
-		platform.RedirectErr(w, r, "/admin/passes", err.Error())
-		return
-	}
-	daily := 1
-	if dailyPtr != nil {
-		daily = *dailyPtr
-	}
-	totalPtr, err := platform.ParseStrictInt(r.FormValue("total_limit"), "总限杯", 0, 9999)
-	if err != nil {
-		platform.RedirectErr(w, r, "/admin/passes", err.Error())
-		return
-	}
-	total := 0
-	if totalPtr != nil {
-		total = *totalPtr
-	}
-	maxMLPtr, err := platform.ParseStrictInt(r.FormValue("max_ml"), "杯型上限", 0, 5000)
-	if err != nil {
-		platform.RedirectErr(w, r, "/admin/passes", err.Error())
-		return
-	}
-	maxML := 0
-	if maxMLPtr != nil {
-		maxML = *maxMLPtr
-	}
-	maxUnit, err := platform.MoneyCents(r.FormValue("max_unit"))
-	if err != nil {
-		platform.RedirectErr(w, r, "/admin/passes", "单杯封顶金额格式不正确")
-		return
-	}
 	benefitType := strings.TrimSpace(r.FormValue("benefit_type"))
 	if benefitType == "" {
 		benefitType = "free_quota"
 	}
+	daily := 0
+	total := 0
+	maxML := 0
+	maxUnit := 0
+	if benefitType != "discount" {
+		dailyPtr, err := platform.ParseStrictInt(r.FormValue("daily_limit"), "每日限杯", 0, 99)
+		if err != nil {
+			platform.RedirectErr(w, r, "/admin/passes", err.Error())
+			return
+		}
+		daily = 1
+		if dailyPtr != nil {
+			daily = *dailyPtr
+		}
+		totalPtr, err := platform.ParseStrictInt(r.FormValue("total_limit"), "总限杯", 0, 9999)
+		if err != nil {
+			platform.RedirectErr(w, r, "/admin/passes", err.Error())
+			return
+		}
+		if totalPtr != nil {
+			total = *totalPtr
+		}
+		maxMLPtr, err := platform.ParseStrictInt(r.FormValue("max_ml"), "杯型上限", 0, 5000)
+		if err != nil {
+			platform.RedirectErr(w, r, "/admin/passes", err.Error())
+			return
+		}
+		if maxMLPtr != nil {
+			maxML = *maxMLPtr
+		}
+		maxUnit, err = platform.MoneyCents(r.FormValue("max_unit"))
+		if err != nil {
+			platform.RedirectErr(w, r, "/admin/passes", "单杯封顶金额格式不正确")
+			return
+		}
+	}
 	bps := 10000
 	if benefitType != "free_quota" {
-		bps, err = ParseDiscountFoldBPS(r.FormValue("discount_fold"), "包月折率", 100, 10000)
+		bps, err = ParseDiscountFoldBPS(r.FormValue("discount_fold"), "包月折率", 100, 9999)
 		if err != nil {
 			platform.RedirectErr(w, r, "/admin/passes", err.Error())
 			return
@@ -666,6 +700,14 @@ func (s *Service) DiscountRuleSave(w http.ResponseWriter, r *http.Request) {
 	if id == 0 && r.FormValue("active") == "" && r.FormValue("active_present") == "" {
 		active = true
 	}
+	oncePerOrder := r.FormValue("once_per_order") == "1"
+	if r.FormValue("once_per_order") == "" && r.FormValue("once_per_order_present") == "" {
+		if id == 0 {
+			oncePerOrder = kind == "fixed"
+		} else if existing, gerr := GetDiscountRule(r.Context(), s.pool, id); gerr == nil {
+			oncePerOrder = existing.OncePerOrder
+		}
+	}
 
 	_, err = SaveDiscountRule(r.Context(), s.pool, DiscountRule{
 		ID:              id,
@@ -680,6 +722,7 @@ func (s *Service) DiscountRuleSave(w http.ResponseWriter, r *http.Request) {
 		MaxUnitCents:    maxUnit,
 		AllowStaff:      r.FormValue("allow_staff") == "1",
 		StackWithMember: r.FormValue("stack_with_member") == "1",
+		OncePerOrder:    oncePerOrder,
 		Active:          active,
 		SortOrder:       sortOrder,
 	})

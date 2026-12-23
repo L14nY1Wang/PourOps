@@ -235,28 +235,33 @@ func CanCustomDiscount(role string) bool {
 
 // PassInfo 表示会员当前持有的一张月卡快照及其本日/总计核销进度。
 type PassInfo struct {
-	ID           int64
-	MemberID     int64
-	PlanID       *int64
-	PlanName     string
-	Scope        string // beer | all
-	BenefitType  string // free_quota | discount | hybrid
-	DailyLimit   int
-	TotalLimit   int
-	MaxML        int
-	MaxUnitCents int
-	CapMode      string // pay_diff | block
-	DiscountBPS  int
-	PriceCents   int
-	PayMethod    string
-	StartsAt     time.Time
-	ExpiresAt    time.Time
-	UsedTotal    int
-	UsedToday    int
-	Status       string // active | revoked
-	Actor        string
-	Note         string
-	CreatedAt    time.Time
+	ID              int64
+	MemberID        int64
+	PlanID          *int64
+	PlanName        string
+	Scope           string // beer | all
+	BenefitType     string // free_quota | discount | hybrid
+	DailyLimit      int
+	TotalLimit      int
+	MaxML           int
+	MaxUnitCents    int
+	CapMode         string // pay_diff | block
+	DiscountBPS     int
+	PriceCents      int
+	PayMethod       string
+	StartsAt        time.Time
+	ExpiresAt       time.Time
+	DurationDays    int
+	RecognizedCents int
+	RefundCents     int
+	RefundedAt      *time.Time
+	RefundNote      string
+	UsedTotal       int
+	UsedToday       int
+	Status          string // active | revoked
+	Actor           string
+	Note            string
+	CreatedAt       time.Time
 }
 
 func (p PassInfo) HasFreeQuota() bool {
@@ -265,6 +270,25 @@ func (p PassInfo) HasFreeQuota() bool {
 
 func (p PassInfo) HasDiscount() bool {
 	return (p.BenefitType == "discount" || p.BenefitType == "hybrid") && p.DiscountBPS > 0 && p.DiscountBPS < 10000
+}
+
+func (p PassInfo) RemainingValueCents() int {
+	return max(p.PriceCents-p.RecognizedCents, 0)
+}
+
+func (p PassInfo) RecognizedText() string { return platform.PriceText(p.RecognizedCents) }
+func (p PassInfo) RefundText() string     { return platform.PriceText(p.RefundCents) }
+func (p PassInfo) RefundedText() string   { return platform.DateTimeText(p.RefundedAt) }
+
+// IsUsableAt 判断月卡在指定时刻是否生效且仍有可用权益（尚有当日免杯配额或带包月折扣）。
+func (p PassInfo) IsUsableAt(now time.Time) bool {
+	if !p.IsActiveAt(now) {
+		return false
+	}
+	if p.HasFreeQuota() && p.RemainingToday() > 0 {
+		return true
+	}
+	return p.HasDiscount()
 }
 
 // RemainingToday 返回该月卡当前营业日还能核销的免单杯数（无每日限制且有总次数时返回剩余总次数）。
@@ -387,6 +411,7 @@ type MemberSnapshot struct {
 	Note                  string
 	Active                bool
 	ActivePass            *PassInfo
+	ActivePasses          []PassInfo
 }
 
 func (m MemberSnapshot) BalanceText() string { return platform.PriceText(m.BalanceCents) }
@@ -411,6 +436,7 @@ type DiscountRule struct {
 	MaxUnitCents    int
 	AllowStaff      bool
 	StackWithMember bool
+	OncePerOrder    bool
 	Active          bool
 	SortOrder       int
 }
@@ -569,6 +595,7 @@ type PricingRequest struct {
 	UsePass           bool
 	PassCupsRequested int // <=0 表示按今日可用配额自动核销符合条件最高价杯
 	Rule              *DiscountRule
+	UsedRuleIDs       map[int64]bool
 	Custom            *CustomDiscount
 	DiscountNote      string
 	UsePoints         bool
@@ -684,6 +711,9 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		}
 		if req.Rule.Kind == "free_flow" {
 			return PricingResult{}, platform.UserErr("畅饮活动需先收费开通，再对活动内酒品记账")
+		}
+		if req.Rule.OncePerOrder && req.Rule.ID > 0 && req.UsedRuleIDs[req.Rule.ID] {
+			return PricingResult{}, platform.UserErr("优惠方案「" + req.Rule.Name + "」每单仅限使用一次，本单已使用过")
 		}
 		if !req.Rule.AllowStaff && !privileged {
 			return PricingResult{}, platform.UserErr("当前账号无权使用「" + req.Rule.Name + "」，请联系店长或 BOSS")
@@ -863,31 +893,49 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		}
 	}
 
-	// 工具函数：按范围筛选尚有余款的行索引并计算余款和
-	eligibleIndices := func(scope string) ([]int, int) {
+	// 工具函数：按范围筛选尚有余款的行索引并计算余款和（excludeScope 非空时排除已被其他规则覆盖的品类）
+	eligibleIndicesWhere := func(scope, excludeScope string) ([]int, int) {
 		var idxs []int
 		sum := 0
 		for i, l := range req.Lines {
-			if rems[i] > 0 && scopeMatches(scope, l.Kind) {
-				idxs = append(idxs, i)
-				sum += rems[i]
+			if rems[i] <= 0 || !scopeMatches(scope, l.Kind) {
+				continue
 			}
+			if excludeScope != "" && scopeMatches(excludeScope, l.Kind) {
+				continue
+			}
+			idxs = append(idxs, i)
+			sum += rems[i]
 		}
 		return idxs, sum
 	}
+	eligibleIndices := func(scope string) ([]int, int) {
+		return eligibleIndicesWhere(scope, "")
+	}
 
-	applyAutoDiscount := func() {
+	normScope := func(s string) string {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return "all"
+		}
+		return s
+	}
+
+	applyAutoDiscount := func(excludeScope string) {
+		if excludeScope == "all" {
+			return
+		}
 		var tierDisc, passPctDisc int
 		var tierIdxs, passIdxs []int
 		if req.Member != nil && req.Member.TierDiscountBPS > 0 && req.Member.TierDiscountBPS < 10000 {
 			var sum int
-			tierIdxs, sum = eligibleIndices(req.Member.TierScope)
+			tierIdxs, sum = eligibleIndicesWhere(req.Member.TierScope, excludeScope)
 			tierDisc = int((int64(sum)*int64(10000-req.Member.TierDiscountBPS) + 5000) / 10000)
 		}
 		if req.UsePass && req.Member != nil && req.Member.ActivePass != nil &&
 			req.Member.ActivePass.IsActiveAt(now) && req.Member.ActivePass.HasDiscount() {
 			var sum int
-			passIdxs, sum = eligibleIndices(req.Member.ActivePass.Scope)
+			passIdxs, sum = eligibleIndicesWhere(req.Member.ActivePass.Scope, excludeScope)
 			passPctDisc = int((int64(sum)*int64(10000-req.Member.ActivePass.DiscountBPS) + 5000) / 10000)
 		}
 		if passPctDisc > tierDisc && passPctDisc > 0 {
@@ -939,8 +987,8 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 			disc = sum
 		}
 		rid := rule.ID
-		res.DiscountRuleID = &rid
 		if disc > 0 {
+			res.DiscountRuleID = &rid
 			alloc := allocateProRata(rems, idxs, disc)
 			for i, d := range alloc {
 				rems[i] -= d
@@ -949,19 +997,24 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 			res.ManualDiscountCents += disc
 			labels = append(labels, rule.Name)
 		} else if rule.Kind == "comp" && len(idxs) > 0 {
+			res.DiscountRuleID = &rid
 			labels = append(labels, rule.Name)
 		}
 		return nil
 	}
 
-	// 2. 剩余金额折扣（默认不折上折；round_down 且开启 stack_with_member 时可叠在会员折后）
+	// 2. 剩余金额折扣（默认同品类不折上折；round_down 开启 stack_with_member 时可叠在会员折后；
+	//    局部范围规则仅屏蔽其覆盖品类的自动会员折，未覆盖品类仍保留会员/包月自动折）
 	switch {
 	case isComp:
 		if err := applyRuleDiscount(req.Rule); err != nil {
 			return PricingResult{}, err
 		}
+		if ruleScope := normScope(req.Rule.Scope); ruleScope != "all" {
+			applyAutoDiscount(ruleScope)
+		}
 	case req.Rule != nil && req.Rule.Kind == "round_down" && req.Rule.StackWithMember:
-		applyAutoDiscount()
+		applyAutoDiscount("")
 		if err := applyRuleDiscount(req.Rule); err != nil {
 			return PricingResult{}, err
 		}
@@ -969,11 +1022,11 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		if err := applyRuleDiscount(req.Rule); err != nil {
 			return PricingResult{}, err
 		}
-	case req.Custom != nil:
-		scope := req.Custom.Scope
-		if scope == "" {
-			scope = "all"
+		if ruleScope := normScope(req.Rule.Scope); ruleScope != "all" {
+			applyAutoDiscount(ruleScope)
 		}
+	case req.Custom != nil:
+		scope := normScope(req.Custom.Scope)
 		idxs, sum := eligibleIndices(scope)
 		var disc int
 		switch req.Custom.Kind {
@@ -991,8 +1044,11 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 			res.ManualDiscountCents += disc
 			labels = append(labels, req.Custom.Summary())
 		}
+		if scope != "all" {
+			applyAutoDiscount(scope)
+		}
 	default:
-		applyAutoDiscount()
+		applyAutoDiscount("")
 	}
 
 	// 3. 积分抵现
@@ -1000,7 +1056,14 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		idxs, sum := eligibleIndices("all")
 		if sum > 0 {
 			maxByPct := int((int64(sum) * int64(cfg.PointsMaxPct)) / 100)
-			maxPtsByCap := int((int64(maxByPct) * int64(cfg.PointsRedeemRate)) / 100)
+			var maxPtsByCap int
+			if cfg.PointsRedeemRate >= 100 {
+				// 1 分钱需 >=1 积分：向上取整才能换满 maxByPct，避免非整除汇率下少抵 1 分
+				maxPtsByCap = int((int64(maxByPct)*int64(cfg.PointsRedeemRate) + 99) / 100)
+			} else {
+				// 1 积分价值 >1 分钱：向下取整避免末位积分被封顶截断导致多扣分
+				maxPtsByCap = int((int64(maxByPct) * int64(cfg.PointsRedeemRate)) / 100)
+			}
 			pointsSpent := min(req.Member.Points, maxPtsByCap)
 			ptsCents := int((int64(pointsSpent) * 100) / int64(cfg.PointsRedeemRate))
 			if ptsCents > maxByPct {

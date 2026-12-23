@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -712,5 +713,742 @@ func TestLoyaltyConfigSaveClearsPresetsAcrossRefresh(t *testing.T) {
 	}
 	if len(st.Loyalty().RechargePresets) != 0 {
 		t.Fatalf("SaveLoyalty 后 Refresh 空档位被误复活: %+v", st.Loyalty().RechargePresets)
+	}
+}
+
+func TestPassRecognitionRefundBalanceAndQueueShift(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
+
+	mID, err := QuickCreateMember(ctx, pool, "退卡排队测试", "13800138111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 实充 ¥500 + 赠金 ¥500（本金占比恰好 50%）
+	if _, err := RechargeMember(ctx, pool, mID, 50000, 50000, "qr", "活动充值", "rc-ref-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	plans, err := ListPassPlans(ctx, pool, true)
+	if err != nil || len(plans) == 0 {
+		t.Fatal("缺少默认月卡方案")
+	}
+	plan := plans[0] // 29900 分，31 天每日 1 杯
+
+	// 连续开 3 张同方案卡（第 1 张余额购，第 2、3 张续费排队）
+	p1, err := IssuePass(ctx, pool, mID, plan.ID, "balance", "首卡余额", "ps-ref-1")
+	if err != nil {
+		t.Fatalf("开首卡失败: %v", err)
+	}
+	if p1.Pass.DurationDays != plan.DurationDays {
+		t.Fatalf("member_passes.duration_days = %d, 期望 %d", p1.Pass.DurationDays, plan.DurationDays)
+	}
+	// 29900 * 50% = 14950 本金扣减 -> 余额 70100, 本金 35050
+	dAfterBuy, err := GetMemberDetail(ctx, pool, mID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dAfterBuy.Member.BalanceCents != 100000-29900 || dAfterBuy.Member.PrincipalBalanceCents != 50000-14950 {
+		t.Fatalf("余额购卡本金占比扣减不符: bal=%d prin=%d", dAfterBuy.Member.BalanceCents, dAfterBuy.Member.PrincipalBalanceCents)
+	}
+
+	p2, err := IssuePass(ctx, pool, mID, plan.ID, "cash", "续卡1", "ps-ref-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3, err := IssuePass(ctx, pool, mID, plan.ID, "cash", "续卡2", "ps-ref-3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p2.Renewed || !p3.Renewed || !p3.Pass.StartsAt.Equal(p2.Pass.ExpiresAt) {
+		t.Fatalf("排队续费卡时间链异常: p1=%+v p2=%+v p3=%+v", p1.Pass, p2.Pass, p3.Pass)
+	}
+
+	// 核销首卡 1 杯，验证按杯权责折算落库与 CheckoutApplyResult 返回
+	var orderID, payID int64
+	if err := pool.QueryRow(ctx, `insert into orders (spot, member_id) values ('bar-1', $1) returning id`, mID).Scan(&orderID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `insert into payments (order_id, amount_cents, items_count, method, member_id, member_pass_id)
+		values ($1, 0, 1, 'pass', $2, $3) returning id`, orderID, mID, p1.Pass.ID).Scan(&payID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	snap, err := LoadCheckoutMemberSnapshot(ctx, tx, mID, 0, now, true)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	applyRes, err := ApplyCheckoutWithResultTx(ctx, tx, CheckoutApplyRequest{
+		OrderID:   orderID,
+		PaymentID: payID,
+		SpotLabel: "吧台 1",
+		Member:    snap,
+		Pricing: PricingResult{
+			GrossCents:          4500,
+			DiscountCents:       4500,
+			PassDiscountCents:   4500,
+			PassQuotaSavedCents: 4500,
+			PassCupsUsed:        1,
+			MemberPassID:        &p1.Pass.ID,
+		},
+		Now: now,
+	})
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("ApplyCheckoutWithResultTx 失败: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wantRec := CalcPassRecognizedCents(29900, 0, 1, 31, 0, 1, 0) // 964
+	if applyRes.PassRecognizedCents != wantRec {
+		t.Fatalf("PassRecognizedCents = %d, want %d", applyRes.PassRecognizedCents, wantRec)
+	}
+
+	// 超额自定义退款必须拒绝
+	if _, err := RefundPass(ctx, pool, p1.Pass.ID, 30000, "超额测试"); err == nil {
+		t.Fatal("超过卡价上限的退款必须被拒绝")
+	}
+
+	// 自动按未核销余值退款：退 29900 - 964 = 28936 至储值余额，按 50% 本金占比还原 14468，且 p2/p3 连续前移
+	refunded, err := RefundPass(ctx, pool, p1.Pass.ID, -1, "搬家退卡")
+	if err != nil {
+		t.Fatalf("RefundPass(auto) 失败: %v", err)
+	}
+	wantRefund := 29900 - wantRec
+	if refunded != wantRefund {
+		t.Fatalf("refunded = %d, want %d", refunded, wantRefund)
+	}
+
+	detail, err := GetMemberDetail(ctx, pool, mID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBal := (100000 - 29900) + wantRefund
+	wantPrin := (50000 - 14950) + (wantRefund+1)/2 // 50% 占比四舍五入 = 14468
+	if detail.Member.BalanceCents != wantBal || detail.Member.PrincipalBalanceCents != wantPrin {
+		t.Fatalf("退卡返还储值与本金不对: bal=%d(want %d) prin=%d(want %d)",
+			detail.Member.BalanceCents, wantBal, detail.Member.PrincipalBalanceCents, wantPrin)
+	}
+	if len(detail.BalanceTxns) == 0 || detail.BalanceTxns[0].Kind != "refund" || detail.BalanceTxns[0].DeltaCents != wantRefund {
+		t.Fatalf("退卡应写入 kind='refund' 流水: %+v", detail.BalanceTxns)
+	}
+
+	// 检查 p1 已作废记退款，p2 已立即前移生效，p3 紧跟 p2
+	byID := make(map[int64]PassInfo, len(detail.Passes))
+	for _, p := range detail.Passes {
+		byID[p.ID] = p
+	}
+	gp1, gp2, gp3 := byID[p1.Pass.ID], byID[p2.Pass.ID], byID[p3.Pass.ID]
+	if gp1.Status != "revoked" || gp1.RefundCents != wantRefund || gp1.RefundedAt == nil || gp1.RefundNote != "搬家退卡" {
+		t.Fatalf("被退卡状态不对: %+v", gp1)
+	}
+	if !gp2.IsActiveAt(time.Now()) {
+		t.Fatalf("首张排队续期卡 p2 应前移至当前立即生效: p2=%+v", gp2)
+	}
+	if !gp3.StartsAt.Equal(gp2.ExpiresAt) {
+		t.Fatalf("次张排队续期卡 p3 应紧跟前移后的 p2 到期时间: p2.Exp=%v p3.Start=%v", gp2.ExpiresAt, gp3.StartsAt)
+	}
+
+	// 测试 HTTP 处理器 refund_mode=none 与 custom
+	svc := NewService(pool, nil, nil, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /admin/members/{id}/passes/{passID}/revoke", svc.MemberRevokePass)
+	reqNone := httptest.NewRequest(http.MethodPost,
+		"/admin/members/"+strconv.FormatInt(mID, 10)+"/passes/"+strconv.FormatInt(p3.Pass.ID, 10)+"/revoke",
+		strings.NewReader(url.Values{"refund_mode": {"none"}, "note": {"仅作废不退"}}.Encode())).WithContext(ctx)
+	reqNone.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recNone := httptest.NewRecorder()
+	mux.ServeHTTP(recNone, reqNone)
+	if recNone.Code != http.StatusSeeOther {
+		t.Fatalf("refund_mode=none 状态码 = %d", recNone.Code)
+	}
+	var p3Refund int
+	if err := pool.QueryRow(ctx, `select refund_cents from member_passes where id=$1`, p3.Pass.ID).Scan(&p3Refund); err != nil {
+		t.Fatal(err)
+	}
+	if p3Refund != 0 {
+		t.Fatalf("refund_mode=none 应记录 refund_cents=0, got=%d", p3Refund)
+	}
+
+	reqCustom := httptest.NewRequest(http.MethodPost,
+		"/admin/members/"+strconv.FormatInt(mID, 10)+"/passes/"+strconv.FormatInt(p2.Pass.ID, 10)+"/revoke",
+		strings.NewReader(url.Values{"refund_mode": {"custom"}, "refund_yuan": {"100"}, "note": {"协商退100"}}.Encode())).WithContext(ctx)
+	reqCustom.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recCustom := httptest.NewRecorder()
+	mux.ServeHTTP(recCustom, reqCustom)
+	if recCustom.Code != http.StatusSeeOther {
+		t.Fatalf("refund_mode=custom 状态码 = %d", recCustom.Code)
+	}
+	var p2Refund int
+	if err := pool.QueryRow(ctx, `select refund_cents from member_passes where id=$1`, p2.Pass.ID).Scan(&p2Refund); err != nil {
+		t.Fatal(err)
+	}
+	if p2Refund != 10000 {
+		t.Fatalf("refund_mode=custom 应记录 refund_cents=10000, got=%d", p2Refund)
+	}
+}
+
+func TestReverseCheckoutLoyaltyTxFullReversalAndVIPProtection(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
+
+	// 1. 普通会员储值 + 积分 + 月卡 + 消费达标升档常客，随后整笔退单完整冲正并降回普通等级
+	mID, err := QuickCreateMember(ctx, pool, "冲正全链路测试", "13800138222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RechargeMember(ctx, pool, mID, 100000, 100000, "qr", "50%本金充值", "rc-rev-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AdjustMemberPoints(ctx, pool, mID, 500, "初始积分"); err != nil {
+		t.Fatal(err)
+	}
+	plans, _ := ListPassPlans(ctx, pool, true)
+	pRes, err := IssuePass(ctx, pool, mID, plans[0].ID, "cash", "办卡", "ps-rev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var orderID, payID int64
+	if err := pool.QueryRow(ctx, `insert into orders (spot, member_id) values ('bar-3', $1) returning id`, mID).Scan(&orderID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `insert into payments (order_id, amount_cents, items_count, method, member_id, member_pass_id, balance_paid_cents, points_spent, points_earned)
+		values ($1, 120000, 2, 'balance', $2, $3, 120000, 500, 1200) returning id`, orderID, mID, pRes.Pass.ID).Scan(&payID); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	tx1, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap1, err := LoadCheckoutMemberSnapshot(ctx, tx1, mID, 0, now, true)
+	if err != nil {
+		_ = tx1.Rollback(ctx)
+		t.Fatal(err)
+	}
+	applyRes, err := ApplyCheckoutWithResultTx(ctx, tx1, CheckoutApplyRequest{
+		OrderID:   orderID,
+		PaymentID: payID,
+		SpotLabel: "吧台 3",
+		Member:    snap1,
+		Pricing: PricingResult{
+			GrossCents:          125000,
+			AmountCents:         120000,
+			DiscountCents:       5000,
+			PassDiscountCents:   4500,
+			PassQuotaSavedCents: 4500,
+			PassCupsUsed:        1,
+			MemberPassID:        &pRes.Pass.ID,
+			BalancePaidCents:    120000,
+			PointsSpent:         500,
+			PointsEarned:        1200,
+			LifetimeSpentDelta:  120000,
+		},
+		Now: now,
+	})
+	if err != nil {
+		_ = tx1.Rollback(ctx)
+		t.Fatalf("ApplyCheckoutWithResultTx 失败: %v", err)
+	}
+	if err := tx1.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	midDetail, _ := GetMemberDetail(ctx, pool, mID)
+	if midDetail.Member.TierName != "常客会员" || midDetail.Member.LifetimeOrders != 1 || midDetail.Member.Points != 1200 {
+		t.Fatalf("结账后应自动升档常客且积分 1200: %+v", midDetail.Member)
+	}
+
+	// 执行整单冲正
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revRes, err := ReverseCheckoutLoyaltyTx(ctx, tx2, CheckoutReverseParams{
+		PaymentID:                     payID,
+		OrderID:                       orderID,
+		MemberID:                      mID,
+		OrderHasOtherPositivePayments: false,
+		AmountCents:                   120000,
+		BalancePaidCents:              120000,
+		PointsEarned:                  1200,
+		PointsSpent:                   500,
+		Note:                          "整单退款测试",
+	})
+	if err != nil {
+		_ = tx2.Rollback(ctx)
+		t.Fatalf("ReverseCheckoutLoyaltyTx 失败: %v", err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if revRes.PrincipalRefundCents != 60000 || revRes.PassCupsRestored != 1 ||
+		revRes.PassRecognizedReversed != applyRes.PassRecognizedCents || revRes.PointsDelta != -700 {
+		t.Fatalf("冲正结果不符: %+v (applyRes=%+v)", revRes, applyRes)
+	}
+
+	afterDetail, err := GetMemberDetail(ctx, pool, mID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterDetail.Member.BalanceCents != 200000 || afterDetail.Member.PrincipalBalanceCents != 100000 ||
+		afterDetail.Member.Points != 500 || afterDetail.Member.LifetimeSpentCents != 0 ||
+		afterDetail.Member.LifetimeOrders != 0 || afterDetail.Member.TierName != "普通会员" {
+		t.Fatalf("冲正后会员状态应完全还原: %+v", afterDetail.Member)
+	}
+	// 月卡核销次数与当日可用额应完全恢复
+	snapAfter, err := LoadCheckoutMemberSnapshot(ctx, pool, mID, 0, now, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapAfter.ActivePass == nil || snapAfter.ActivePass.UsedTotal != 0 || snapAfter.ActivePass.UsedToday != 0 || snapAfter.ActivePass.RecognizedCents != 0 {
+		t.Fatalf("冲正后月卡应完全恢复可用: %+v", snapAfter.ActivePass)
+	}
+
+	// 2. 手工指定高折 VIP（min_spent=0, 8折）退单冲正绝不被降级，且拆分单存在其他正付款时不扣减 lifetime_orders
+	vipTierID, err := SaveTier(ctx, pool, Tier{
+		Name: "退单保护VIP", SortOrder: 1, MinSpentCents: 0, DiscountBPS: 8000, ApplyScope: "all", PointsRateBPS: 15000, Active: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vipID, err := SaveMember(ctx, pool, Member{Name: "手工VIP", Phone: "13800138223", TierID: &vipTierID, Active: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `update members set lifetime_spent_cents=50000, lifetime_orders=2 where id=$1`, vipID); err != nil {
+		t.Fatal(err)
+	}
+	tx3, _ := pool.Begin(ctx)
+	if _, err := ReverseCheckoutLoyaltyTx(ctx, tx3, CheckoutReverseParams{
+		MemberID:                      vipID,
+		OrderHasOtherPositivePayments: true,
+		AmountCents:                   50000,
+		Note:                          "拆分单部分退单",
+	}); err != nil {
+		_ = tx3.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx3.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	vipAfter, _ := GetMemberDetail(ctx, pool, vipID)
+	if vipAfter.Member.TierIDVal() != vipTierID || vipAfter.Member.LifetimeOrders != 2 || vipAfter.Member.LifetimeSpentCents != 0 {
+		t.Fatalf("手工 VIP 应保持原等级且同单尚有其他正付款时不减订单数: %+v", vipAfter.Member)
+	}
+}
+
+func TestSearchMembersForStaffBlocksOracleAndEnumeration(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
+
+	m1, err := QuickCreateMember(ctx, pool, "张三丰", "13812348000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := QuickCreateMember(ctx, pool, "李四光", "13899997777"); err != nil {
+		t.Fatal(err)
+	}
+	d1, err := GetMemberDetail(ctx, pool, m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 禁止 M000 前缀遍历与前中段子串逐位探测 Oracle
+	for _, probe := range []string{"", "M000", "M0000", "1381", "13812", "138123", "1381234", "张三", "1234", strings.Repeat("1", 41)} {
+		got, err := SearchMembersForStaff(ctx, pool, probe, 12)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("SearchMembersForStaff(%q) 不应泄露记录: len=%d err=%v", probe, len(got), err)
+		}
+	}
+
+	// 2. 4 位手机尾号精确命中
+	byTail, err := SearchMembersForStaff(ctx, pool, "8000", 12)
+	if err != nil || len(byTail) != 1 || byTail[0].ID != m1 {
+		t.Fatalf("尾号 8000 应命中 m1(%d): got=%+v err=%v", m1, byTail, err)
+	}
+
+	// 3. 完整手机号精确命中
+	byPhone, err := SearchMembersForStaff(ctx, pool, "13812348000", 12)
+	if err != nil || len(byPhone) != 1 || byPhone[0].ID != m1 {
+		t.Fatalf("完整手机号应精确命中 m1(%d): got=%+v err=%v", m1, byPhone, err)
+	}
+
+	// 4. 完整会员卡号大小写不敏感精确命中
+	byNo, err := SearchMembersForStaff(ctx, pool, strings.ToLower(d1.Member.MemberNo), 12)
+	if err != nil || len(byNo) != 1 || byNo[0].ID != m1 {
+		t.Fatalf("完整卡号(%s)应精确命中 m1(%d): got=%+v err=%v", d1.Member.MemberNo, m1, byNo, err)
+	}
+
+	// 5. 管理端 SearchMembers 超 64 字符拦截
+	overLen, err := SearchMembers(ctx, pool, strings.Repeat("a", 65), 12)
+	if err != nil || len(overLen) != 0 {
+		t.Fatalf("SearchMembers 超 64 字符应返回空: len=%d err=%v", len(overLen), err)
+	}
+}
+
+func TestMultiPassSmartSelectionAndOverviewFilter(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
+
+	mID, err := QuickCreateMember(ctx, pool, "多卡会员", "13800138333")
+	if err != nil {
+		t.Fatal(err)
+	}
+	planQuota1, err := SavePassPlan(ctx, pool, PassPlan{
+		Name: "10天每日1杯A", PriceCents: 10000, DurationDays: 10, Scope: "beer", BenefitType: "free_quota", DailyLimit: 1, Active: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planQuota2, err := SavePassPlan(ctx, pool, PassPlan{
+		Name: "20天每日1杯B", PriceCents: 20000, DurationDays: 20, Scope: "beer", BenefitType: "free_quota", DailyLimit: 1, Active: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planDisc, err := SavePassPlan(ctx, pool, PassPlan{
+		Name: "31天全场85折", PriceCents: 9900, DurationDays: 31, Scope: "all", BenefitType: "discount", DiscountBPS: 8500, Active: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pA, err := IssuePass(ctx, pool, mID, planQuota1, "cash", "", "mp-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pB, err := IssuePass(ctx, pool, mID, planQuota2, "cash", "", "mp-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pDisc, err := IssuePass(ctx, pool, mID, planDisc, "cash", "", "mp-d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 再续费一张排队卡（未生效）
+	pQueued, err := IssuePass(ctx, pool, mID, planQuota1, "cash", "", "mp-q")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	// 1. 初始优先选中到期最早且有当日配额的 pA，且 ActivePasses 包含全部 3 张当前有效卡
+	snap0, err := LoadCheckoutMemberSnapshot(ctx, pool, mID, 0, now, false)
+	if err != nil || snap0.ActivePass == nil || snap0.ActivePass.ID != pA.Pass.ID || len(snap0.ActivePasses) != 3 {
+		t.Fatalf("初始应选中 pA(%d) 且 ActivePasses=3: got=%+v", pA.Pass.ID, snap0)
+	}
+
+	// SkipPass=true 时不读取月卡
+	snapSkip, err := LoadCheckoutMemberSnapshotOpts(ctx, pool, mID, now, MemberSnapshotOptions{SkipPass: true})
+	if err != nil || snapSkip.ActivePass != nil || len(snapSkip.ActivePasses) != 0 {
+		t.Fatalf("SkipPass=true 不应加载月卡: %+v", snapSkip)
+	}
+
+	// 核销 pA 今日配额 -> 下一次自动切换为尚有配额的 pB（不再被先到期的 pA 遮蔽！）
+	var ord1, pay1, pay2 int64
+	_ = pool.QueryRow(ctx, `insert into orders (spot, member_id) values ('bar-4', $1) returning id`, mID).Scan(&ord1)
+	_ = pool.QueryRow(ctx, `insert into payments (order_id, amount_cents, items_count, method, member_id, member_pass_id) values ($1, 0, 1, 'pass', $2, $3) returning id`, ord1, mID, pA.Pass.ID).Scan(&pay1)
+	txA, _ := pool.Begin(ctx)
+	sA, _ := LoadCheckoutMemberSnapshot(ctx, txA, mID, 0, now, true)
+	if err := ApplyCheckoutTx(ctx, txA, CheckoutApplyRequest{
+		OrderID: ord1, PaymentID: pay1, SpotLabel: "吧台 4", Member: sA,
+		Pricing: PricingResult{PassCupsUsed: 1, PassDiscountCents: 4000, PassQuotaSavedCents: 4000, MemberPassID: &pA.Pass.ID},
+		Now:     now,
+	}); err != nil {
+		_ = txA.Rollback(ctx)
+		t.Fatal(err)
+	}
+	_ = txA.Commit(ctx)
+
+	snap1, err := LoadCheckoutMemberSnapshot(ctx, pool, mID, 0, now, false)
+	if err != nil || snap1.ActivePass == nil || snap1.ActivePass.ID != pB.Pass.ID {
+		t.Fatalf("pA 今日配额用尽后应自动选中 pB(%d): got=%+v", pB.Pass.ID, snap1.ActivePass)
+	}
+	// ListMembers / SearchMembers / SearchMembersForStaff / GetMemberDetail 均保持一致选中 pB
+	if ms, _ := ListMembers(ctx, pool, "13800138333", 0, "has_pass"); len(ms) != 1 || ms[0].ActivePass == nil || ms[0].ActivePass.ID != pB.Pass.ID {
+		t.Fatalf("ListMembers 应选中 pB: %+v", ms)
+	}
+	if sm, _ := SearchMembersForStaff(ctx, pool, "8333", 12); len(sm) != 1 || sm[0].ActivePass == nil || sm[0].ActivePass.ID != pB.Pass.ID {
+		t.Fatalf("SearchMembersForStaff 应选中 pB: %+v", sm)
+	}
+
+	// 再核销 pB 今日配额 -> 两张免杯卡今日均已用尽，自动回落选中 85 折包月卡 pDisc
+	_ = pool.QueryRow(ctx, `insert into payments (order_id, amount_cents, items_count, method, member_id, member_pass_id) values ($1, 0, 1, 'pass', $2, $3) returning id`, ord1, mID, pB.Pass.ID).Scan(&pay2)
+	txB, _ := pool.Begin(ctx)
+	sB, _ := LoadCheckoutMemberSnapshot(ctx, txB, mID, 0, now, true)
+	if err := ApplyCheckoutTx(ctx, txB, CheckoutApplyRequest{
+		OrderID: ord1, PaymentID: pay2, SpotLabel: "吧台 4", Member: sB,
+		Pricing: PricingResult{PassCupsUsed: 1, PassDiscountCents: 4000, PassQuotaSavedCents: 4000, MemberPassID: &pB.Pass.ID},
+		Now:     now,
+	}); err != nil {
+		_ = txB.Rollback(ctx)
+		t.Fatal(err)
+	}
+	_ = txB.Commit(ctx)
+
+	snap2, err := LoadCheckoutMemberSnapshot(ctx, pool, mID, 0, now, false)
+	if err != nil || snap2.ActivePass == nil || snap2.ActivePass.ID != pDisc.Pass.ID {
+		t.Fatalf("两张免杯卡今日用尽后应自动切换至折扣卡 pDisc(%d): got=%+v", pDisc.Pass.ID, snap2.ActivePass)
+	}
+
+	// ListPassesOverview("active") 不应包含待生效排队卡 pQueued
+	activeOverview, err := ListPassesOverview(ctx, pool, "active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range activeOverview {
+		if row.Pass.ID == pQueued.Pass.ID {
+			t.Fatalf("ListPassesOverview(active) 不应包含待生效排队卡 #%d", pQueued.Pass.ID)
+		}
+	}
+}
+
+func TestConcurrentApplyCheckoutGuardAndIdemKindIsolation(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
+
+	mID, err := QuickCreateMember(ctx, pool, "并发与幂等隔离", "13800138444")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. 充值（含赠金）-> 消费 -> 同 key 重放验证精确回查原赠金与原余额 -> 同 key 调账验证 kind 隔离
+	rec1, err := RechargeMember(ctx, pool, mID, 50000, 5000, "qr", "首充", "shared-idem-1")
+	if err != nil || rec1.BalanceAfterCents != 55000 || rec1.BonusCents != 5000 {
+		t.Fatalf("首充失败: %+v err=%v", rec1, err)
+	}
+	if err := AdjustMemberBalance(ctx, pool, mID, -50000, "先花掉部分"); err != nil {
+		t.Fatal(err)
+	}
+	recReplay, err := RechargeMember(ctx, pool, mID, 50000, 5000, "qr", "重放", "shared-idem-1")
+	if err != nil || !recReplay.Replayed || recReplay.BonusCents != 5000 || recReplay.BalanceAfterCents != 55000 {
+		t.Fatalf("充值重放应精确回查原赠金 5000 与充后余额 55000: got=%+v err=%v", recReplay, err)
+	}
+	// 相同 idem key 用于 kind='adjust' 不得被 recharge key 误吞
+	if err := AdjustMemberBalanceWithIdem(ctx, pool, mID, -1000, "同key调账隔离测试", "shared-idem-1"); err != nil {
+		t.Fatalf("同 key 不同 kind 的调账应成功: %v", err)
+	}
+	dAfterIso, _ := GetMemberDetail(ctx, pool, mID)
+	if dAfterIso.Member.BalanceCents != 4000 {
+		t.Fatalf("调账隔离后余额应为 4000, got=%d", dAfterIso.Member.BalanceCents)
+	}
+
+	// 2. 并发扣款与月卡核销：即使调用方未传 lockForUpdate=true 读取快照，ApplyCheckoutWithResultTx 内部相对增量+锁守卫仍保证仅 1 笔成功不扣穿
+	plans, _ := ListPassPlans(ctx, pool, true)
+	pRes, err := IssuePass(ctx, pool, mID, plans[0].ID, "cash", "", "conc-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	// 故意不加锁预读同一份快照（余额 4000、月卡今剩 1 杯）
+	staleSnap, err := LoadCheckoutMemberSnapshot(ctx, pool, mID, 0, now, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 6
+	orderIDs := make([]int64, workers)
+	payIDs := make([]int64, workers)
+	for i := 0; i < workers; i++ {
+		if err := pool.QueryRow(ctx, `insert into orders (spot, member_id) values ($1, $2) returning id`,
+			"temp-"+strconv.Itoa(i+1), mID).Scan(&orderIDs[i]); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `insert into payments (order_id, amount_cents, items_count, method, member_id, member_pass_id, balance_paid_cents)
+			values ($1, 3000, 1, 'balance', $2, $3, 3000) returning id`, orderIDs[i], mID, pRes.Pass.ID).Scan(&payIDs[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tx, berr := pool.Begin(ctx)
+			if berr != nil {
+				errCh <- berr
+				return
+			}
+			defer tx.Rollback(ctx)
+			_, aerr := ApplyCheckoutWithResultTx(ctx, tx, CheckoutApplyRequest{
+				OrderID:   orderIDs[idx],
+				PaymentID: payIDs[idx],
+				SpotLabel: "并发台",
+				Member:    staleSnap,
+				Pricing: PricingResult{
+					GrossCents:          7500,
+					AmountCents:         3000,
+					DiscountCents:       4500,
+					PassDiscountCents:   4500,
+					PassQuotaSavedCents: 4500,
+					PassCupsUsed:        1,
+					MemberPassID:        &pRes.Pass.ID,
+					BalancePaidCents:    3000,
+					LifetimeSpentDelta:  3000,
+				},
+				Now: now,
+			})
+			if aerr != nil {
+				errCh <- aerr
+				return
+			}
+			errCh <- tx.Commit(ctx)
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+
+	okCount := 0
+	for e := range errCh {
+		if e == nil {
+			okCount++
+		}
+	}
+	if okCount != 1 {
+		t.Fatalf("6 并发抢扣余额 4000（每笔 3000）+ 月卡日限 1 杯应仅 1 笔成功, 实际 okCount=%d", okCount)
+	}
+	finalDetail, _ := GetMemberDetail(ctx, pool, mID)
+	if finalDetail.Member.BalanceCents != 1000 {
+		t.Fatalf("并发后最终余额应为 1000, got=%d", finalDetail.Member.BalanceCents)
+	}
+	var passUsed int
+	_ = pool.QueryRow(ctx, `select used_total from member_passes where id=$1`, pRes.Pass.ID).Scan(&passUsed)
+	if passUsed != 1 {
+		t.Fatalf("并发后月卡核销总次应为 1, got=%d", passUsed)
+	}
+
+	// 3. 同一 order_id 多次正金额拆单支付，lifetime_orders 仅计 1 次
+	var splitOrder, splitPay1, splitPay2 int64
+	_ = pool.QueryRow(ctx, `insert into orders (spot, member_id) values ('bar-9', $1) returning id`, mID).Scan(&splitOrder)
+	_ = pool.QueryRow(ctx, `insert into payments (order_id, amount_cents, items_count, method, member_id) values ($1, 1000, 1, 'qr', $2) returning id`, splitOrder, mID).Scan(&splitPay1)
+	txS1, _ := pool.Begin(ctx)
+	sS1, _ := LoadCheckoutMemberSnapshot(ctx, txS1, mID, 0, now, true)
+	if err := ApplyCheckoutTx(ctx, txS1, CheckoutApplyRequest{
+		OrderID: splitOrder, PaymentID: splitPay1, SpotLabel: "吧台 9", Member: sS1,
+		Pricing: PricingResult{AmountCents: 1000, LifetimeSpentDelta: 1000}, Now: now,
+	}); err != nil {
+		_ = txS1.Rollback(ctx)
+		t.Fatal(err)
+	}
+	_ = txS1.Commit(ctx)
+
+	_ = pool.QueryRow(ctx, `insert into payments (order_id, amount_cents, items_count, method, member_id) values ($1, 2000, 1, 'qr', $2) returning id`, splitOrder, mID).Scan(&splitPay2)
+	txS2, _ := pool.Begin(ctx)
+	sS2, _ := LoadCheckoutMemberSnapshot(ctx, txS2, mID, 0, now, true)
+	if err := ApplyCheckoutTx(ctx, txS2, CheckoutApplyRequest{
+		OrderID: splitOrder, PaymentID: splitPay2, SpotLabel: "吧台 9", Member: sS2,
+		Pricing: PricingResult{AmountCents: 2000, LifetimeSpentDelta: 2000}, Now: now,
+	}); err != nil {
+		_ = txS2.Rollback(ctx)
+		t.Fatal(err)
+	}
+	_ = txS2.Commit(ctx)
+
+	afterSplit, _ := GetMemberDetail(ctx, pool, mID)
+	// 前面并发成功 1 单 + 本拆单计 1 单 = 2 单（非 3 单）
+	if afterSplit.Member.LifetimeOrders != 2 {
+		t.Fatalf("同订单拆单支付 2 次应仅计 1 单（总计 2 单）, got=%d", afterSplit.Member.LifetimeOrders)
+	}
+}
+
+func TestAuditLogsStrictPayMethodAndPassPlanNormalization(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
+
+	// 1. 非法非空收款方式必须报错，空串仍默认 qr
+	mID, err := QuickCreateMember(ctx, pool, "校验测试", "13800138555")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RechargeMember(ctx, pool, mID, 1000, 0, "bitcoin", "", "bad-m-1"); err == nil {
+		t.Fatal("非法收款方式应返回 UserErr")
+	}
+	if res, err := RechargeMember(ctx, pool, mID, 1000, 0, "", "", "def-m-1"); err != nil || res.PayMethod != "qr" {
+		t.Fatalf("空收款方式应默认 qr: res=%+v err=%v", res, err)
+	}
+	plans, _ := ListPassPlans(ctx, pool, true)
+	if _, err := IssuePass(ctx, pool, mID, plans[0].ID, "crypto", "", "bad-p-1"); err == nil {
+		t.Fatal("办卡非法收款方式应返回 UserErr")
+	}
+
+	// 2. 纯折扣月卡方案自动清零配额字段，并拦截 10 折
+	if _, err := SavePassPlan(ctx, pool, PassPlan{
+		Name: "无效10折卡", PriceCents: 1000, DurationDays: 31, Scope: "all", BenefitType: "discount", DiscountBPS: 10000, Active: true,
+	}); err == nil {
+		t.Fatal("包月折扣卡 10 折应被拦截")
+	}
+	discPlanID, err := SavePassPlan(ctx, pool, PassPlan{
+		Name: "纯折扣9折卡", PriceCents: 9900, DurationDays: 31, Scope: "all", BenefitType: "discount",
+		DailyLimit: 5, TotalLimit: 30, MaxML: 500, MaxUnitCents: 4000, DiscountBPS: 9000, Active: true,
+	})
+	if err != nil {
+		t.Fatalf("SavePassPlan(discount) 失败: %v", err)
+	}
+	gotPlan, err := GetPassPlan(ctx, pool, discPlanID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPlan.DailyLimit != 0 || gotPlan.TotalLimit != 0 || gotPlan.MaxML != 0 || gotPlan.MaxUnitCents != 0 {
+		t.Fatalf("纯折扣月卡应清零配额无关字段: %+v", gotPlan)
+	}
+	if err := TogglePassPlan(ctx, pool, discPlanID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 会员编辑/停启用、等级、折扣规则（含 OncePerOrder）均写入对应营运审计流水
+	if _, err := SaveMember(ctx, pool, Member{ID: mID, Name: "校验测试改名", Phone: "13800138555", Active: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ToggleMember(ctx, pool, mID); err != nil {
+		t.Fatal(err)
+	}
+	tierID, err := SaveTier(ctx, pool, Tier{Name: "审计等级", MinSpentCents: 50000, DiscountBPS: 9200, ApplyScope: "all", PointsRateBPS: 11000, Active: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ToggleTier(ctx, pool, tierID); err != nil {
+		t.Fatal(err)
+	}
+	ruleID, err := SaveDiscountRule(ctx, pool, DiscountRule{
+		Name: "每单一次立减", Kind: "fixed", FixedCents: 500, Scope: "all", OncePerOrder: true, Active: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRule, err := GetDiscountRule(ctx, pool, ruleID)
+	if err != nil || !gotRule.OncePerOrder {
+		t.Fatalf("OncePerOrder 未正确持久化: rule=%+v err=%v", gotRule, err)
+	}
+	if err := ToggleDiscountRule(ctx, pool, ruleID); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteDiscountRule(ctx, pool, ruleID); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, opKind := range []string{
+		platform.OpTierUpdate,
+		platform.OpDiscountRule,
+		platform.OpPassPlan,
+		platform.OpMemberUpdate,
+	} {
+		var cnt int
+		if err := pool.QueryRow(ctx, `select count(*)::int from operation_events where kind=$1`, opKind).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt < 2 {
+			t.Fatalf("营运审计流水 %q 期望 >= 2 条, 实际 %d", opKind, cnt)
+		}
 	}
 }

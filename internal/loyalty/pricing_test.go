@@ -734,3 +734,271 @@ func TestFreeFlowLabelAvoidsStuttering(t *testing.T) {
 		}
 	}
 }
+
+func TestCalcPassRecognizedCentsZeroDriftAndBounds(t *testing.T) {
+	// 1. 31 天每日 1 杯月卡 ¥299（29900 分），逐杯核销 31 次精确累计 29900 无尾差，第 32 杯归 0
+	totalRec := 0
+	for used := 0; used < 31; used++ {
+		delta := CalcPassRecognizedCents(29900, 0, 1, 31, used, 1, totalRec)
+		if delta != 964 && delta != 965 {
+			t.Fatalf("第 %d 杯折算额异常: got=%d", used+1, delta)
+		}
+		totalRec += delta
+	}
+	if totalRec != 29900 {
+		t.Fatalf("31 杯累计折算总额 = %d, 期望精确 29900", totalRec)
+	}
+	if extra := CalcPassRecognizedCents(29900, 0, 1, 31, 31, 1, totalRec); extra != 0 {
+		t.Fatalf("满额后再次核销应返回 0, got=%d", extra)
+	}
+
+	// 2. 固定总次数卡（totalLimit=10，售价 ¥199），分批多杯核销（2+3+5=10）精确累计 19900
+	rec2 := 0
+	used2 := 0
+	for _, cups := range []int{2, 3, 5} {
+		d := CalcPassRecognizedCents(19900, 10, 2, 31, used2, cups, rec2)
+		rec2 += d
+		used2 += cups
+	}
+	if rec2 != 19900 {
+		t.Fatalf("总限次卡分批累计 = %d, 期望 19900", rec2)
+	}
+
+	// 3. 单次超限核销封顶至售价余值
+	if d := CalcPassRecognizedCents(10000, 10, 5, 31, 8, 5, 8000); d != 2000 {
+		t.Fatalf("超限单批封顶余值 = %d, 期望 2000", d)
+	}
+
+	// 4. totalLimit=0 且 dailyLimit=0 时分母兜底为 1，首杯确认全价，后续返回 0
+	if d := CalcPassRecognizedCents(9900, 0, 0, 31, 0, 1, 0); d != 9900 {
+		t.Fatalf("无限次分母兜底首杯 = %d, 期望 9900", d)
+	}
+	if d := CalcPassRecognizedCents(9900, 0, 0, 31, 1, 1, 9900); d != 0 {
+		t.Fatalf("无限次分母兜底次杯 = %d, 期望 0", d)
+	}
+
+	// 5. 异常/边界输入（0元卡、0杯、已确认满额）均返回 0
+	if d := CalcPassRecognizedCents(0, 10, 1, 31, 0, 1, 0); d != 0 {
+		t.Fatalf("0 元卡应返回 0, got=%d", d)
+	}
+	if d := CalcPassRecognizedCents(10000, 10, 1, 31, 0, 0, 0); d != 0 {
+		t.Fatalf("0 杯应返回 0, got=%d", d)
+	}
+	if d := CalcPassRecognizedCents(10000, 10, 1, 31, 5, 1, 10000); d != 0 {
+		t.Fatalf("已满额应返回 0, got=%d", d)
+	}
+}
+
+func TestCalculateCheckoutOncePerOrder(t *testing.T) {
+	lines := []OrderLineInput{{ItemID: 1, Kind: "beer", Name: "IPA", UnitCents: 5000, Qty: 1, ML: 330}}
+	onceRule := &DiscountRule{
+		ID:           42,
+		Name:         "首单立减10元",
+		Kind:         "fixed",
+		FixedCents:   1000,
+		Scope:        "all",
+		AllowStaff:   true,
+		OncePerOrder: true,
+		Active:       true,
+	}
+
+	// 首次使用成功
+	res, err := CalculateCheckout(PricingRequest{
+		Lines:       lines,
+		Rule:        onceRule,
+		UsedRuleIDs: map[int64]bool{99: true},
+		ActorRole:   ui.RoleStaff,
+		LoyaltyCfg:  settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil || res.AmountCents != 4000 || res.ManualDiscountCents != 1000 {
+		t.Fatalf("首次使用 OncePerOrder 规则应成功: res=%+v err=%v", res, err)
+	}
+
+	// 同单再次使用同一 OncePerOrder 规则必须返回明确错误
+	if _, err := CalculateCheckout(PricingRequest{
+		Lines:       lines,
+		Rule:        onceRule,
+		UsedRuleIDs: map[int64]bool{42: true},
+		ActorRole:   ui.RoleStaff,
+		LoyaltyCfg:  settings.DefaultLoyaltyConfig(),
+	}); err == nil {
+		t.Fatal("本单已使用过的 OncePerOrder 规则必须被拒绝")
+	}
+
+	// OncePerOrder=false 规则可同单重复使用
+	repeatRule := *onceRule
+	repeatRule.OncePerOrder = false
+	res2, err := CalculateCheckout(PricingRequest{
+		Lines:       lines,
+		Rule:        &repeatRule,
+		UsedRuleIDs: map[int64]bool{42: true},
+		ActorRole:   ui.RoleStaff,
+		LoyaltyCfg:  settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil || res2.AmountCents != 4000 {
+		t.Fatalf("非 OncePerOrder 规则应允许重复使用: res=%+v err=%v", res2, err)
+	}
+}
+
+func TestCalculateCheckoutScopedRulePreservesUncoveredMemberDiscount(t *testing.T) {
+	member := &MemberSnapshot{
+		ID:              1,
+		Name:            "黑金老客",
+		TierName:        "黑金会员",
+		TierDiscountBPS: 9000, // 全场 9 折
+		TierScope:       "all",
+		Active:          true,
+	}
+	mixedLines := []OrderLineInput{
+		{ItemID: 1, Kind: "beer", Name: "世涛", UnitCents: 10000, Qty: 1, ML: 330},
+		{ItemID: 2, Kind: "retail", Name: "牛肉干", UnitCents: 4000, Qty: 1},
+	}
+
+	// 1. 仅零售立减 ¥5：零售减 500 -> 3500；未覆盖的桶装啤酒保留黑金 9 折（减 1000 -> 9000），合计 12500
+	retailFixed := &DiscountRule{
+		ID: 11, Name: "零售立减5元", Kind: "fixed", FixedCents: 500, Scope: "retail", AllowStaff: true, Active: true,
+	}
+	res1, err := CalculateCheckout(PricingRequest{
+		Lines:      mixedLines,
+		Member:     member,
+		Rule:       retailFixed,
+		ActorRole:  ui.RoleStaff,
+		LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("局部固定立减算价失败: %v", err)
+	}
+	if res1.ManualDiscountCents != 500 || res1.MemberDiscountCents != 1000 || res1.AmountCents != 12500 ||
+		res1.Lines[0].PaidCents != 9000 || res1.Lines[1].PaidCents != 3500 {
+		t.Fatalf("局部固定立减应保留未覆盖品类的会员折: got=%+v lines=%+v", res1, res1.Lines)
+	}
+
+	// 2. 仅零售免单 comp：零售免 4000 -> 0；未覆盖的桶装啤酒仍享黑金 9 折（9000）
+	retailComp := &DiscountRule{
+		ID: 12, Name: "小食免单", Kind: "comp", Scope: "retail", AllowStaff: false, Active: true,
+	}
+	res2, err := CalculateCheckout(PricingRequest{
+		Lines:      mixedLines,
+		Member:     member,
+		Rule:       retailComp,
+		ActorRole:  ui.RoleBoss,
+		LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("局部 comp 算价失败: %v", err)
+	}
+	if res2.ManualDiscountCents != 4000 || res2.MemberDiscountCents != 1000 || res2.AmountCents != 9000 {
+		t.Fatalf("局部 comp 应保留未覆盖桶装的会员折: got=%+v", res2)
+	}
+
+	// 3. 仅点啤酒却误选零售规则：规则未命中（DiscountRuleID 置空、手工折 0），啤酒仍享完整黑金 9 折
+	res3, err := CalculateCheckout(PricingRequest{
+		Lines:      mixedLines[:1],
+		Member:     member,
+		Rule:       retailFixed,
+		ActorRole:  ui.RoleStaff,
+		LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("未命中局部规则算价失败: %v", err)
+	}
+	if res3.ManualDiscountCents != 0 || res3.DiscountRuleID != nil || res3.MemberDiscountCents != 1000 || res3.AmountCents != 9000 {
+		t.Fatalf("未命中的局部规则不应剥夺会员折或占用 DiscountRuleID: got=%+v", res3)
+	}
+
+	// 4. 仅桶装自定义 85 折：桶装折 1500，未覆盖零售保留黑金 9 折（折 400），实付 12100
+	res4, err := CalculateCheckout(PricingRequest{
+		Lines:      mixedLines,
+		Member:     member,
+		Custom:     &CustomDiscount{Kind: "percent", DiscountBPS: 8500, Scope: "beer"},
+		ActorRole:  ui.RoleManager,
+		LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("局部自定义折扣算价失败: %v", err)
+	}
+	if res4.ManualDiscountCents != 1500 || res4.MemberDiscountCents != 400 || res4.AmountCents != 12100 {
+		t.Fatalf("局部自定义折扣应保留零售会员折: got=%+v", res4)
+	}
+
+	// 5. 全场规则仍与会员折互斥，不折上折
+	allRule := &DiscountRule{
+		ID: 13, Name: "全场85折", Kind: "percent", DiscountBPS: 8500, Scope: "all", AllowStaff: true, Active: true,
+	}
+	res5, err := CalculateCheckout(PricingRequest{
+		Lines:      mixedLines,
+		Member:     member,
+		Rule:       allRule,
+		ActorRole:  ui.RoleStaff,
+		LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("全场规则算价失败: %v", err)
+	}
+	if res5.MemberDiscountCents != 0 || res5.ManualDiscountCents != 2100 || res5.AmountCents != 11900 {
+		t.Fatalf("全场规则不应与会员折叠加: got=%+v", res5)
+	}
+}
+
+func TestCalculateCheckoutPointsRedeemNonDivisibleRateCeiling(t *testing.T) {
+	// 150 分抵 1 元：maxByPct=1 分需要 ceil(1*150/100)=2 分，向上取整后不再丢失 1 分抵扣额
+	cfg := settings.LoyaltyConfig{
+		PointsPerYuan:    1,
+		PointsRedeemRate: 150,
+		PointsMaxPct:     50,
+	}
+	member := &MemberSnapshot{ID: 1, Name: "高汇率积分客", Points: 1000, Active: true}
+
+	res1, err := CalculateCheckout(PricingRequest{
+		Lines:      []OrderLineInput{{ItemID: 1, Kind: "retail", Name: "测试", UnitCents: 2, Qty: 1}},
+		Member:     member,
+		UsePoints:  true,
+		ActorRole:  ui.RoleStaff,
+		LoyaltyCfg: cfg,
+	})
+	if err != nil {
+		t.Fatalf("CalculateCheckout(2分) 失败: %v", err)
+	}
+	if res1.PointsDiscountCents != 1 || res1.PointsSpent != 2 || res1.AmountCents != 1 {
+		t.Fatalf("150分汇率抵1分结果不符: got=%+v", res1)
+	}
+
+	res2, err := CalculateCheckout(PricingRequest{
+		Lines:      []OrderLineInput{{ItemID: 1, Kind: "retail", Name: "测试", UnitCents: 1002, Qty: 1}},
+		Member:     member,
+		UsePoints:  true,
+		ActorRole:  ui.RoleStaff,
+		LoyaltyCfg: cfg,
+	})
+	if err != nil {
+		t.Fatalf("CalculateCheckout(1002分) 失败: %v", err)
+	}
+	if res2.PointsDiscountCents != 501 || res2.PointsSpent != 752 || res2.AmountCents != 501 {
+		t.Fatalf("150分汇率抵501分结果不符: got=%+v", res2)
+	}
+}
+
+func TestRoundPrincipalDelta(t *testing.T) {
+	cases := []struct {
+		principal, balance, spend, want int
+	}{
+		{500, 1000, 1, 1},   // 0.5 四舍五入为 1，消除高频小额消费向下截断为 0 的漂移
+		{500, 1000, 33, 17}, // 16.5 -> 17
+		{1000, 1000, 333, 333},
+		{1000, 1000, 1000, 1000},
+		{300, 1000, 1000, 300},
+		{0, 1000, 500, 0},
+		{900, 1000, 200, 180},
+	}
+	for _, tc := range cases {
+		got := roundPrincipalDelta(tc.principal, tc.balance, tc.spend)
+		if got != tc.want {
+			t.Fatalf("roundPrincipalDelta(%d,%d,%d) = %d, want %d", tc.principal, tc.balance, tc.spend, got, tc.want)
+		}
+		remBal := tc.balance - tc.spend
+		remPrin := tc.principal - got
+		if remPrin < 0 || remPrin > remBal {
+			t.Fatalf("不变量破坏: remPrin=%d remBal=%d", remPrin, remBal)
+		}
+	}
+}
