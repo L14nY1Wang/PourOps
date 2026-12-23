@@ -9,14 +9,14 @@ import (
 	"testing"
 
 	"pourops/internal/catalog"
-	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func ptrF(v float64) *float64 { return &v }
 
 func TestLookupCatalogRankingAndDetail(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc := NewService(NewLocalCatalogProvider(pool))
 	ctx := context.Background()
 
@@ -89,7 +89,7 @@ func TestLookupCatalogRankingAndDetail(t *testing.T) {
 }
 
 func TestLookupLocalCatalogWithCustomCategoriesFn(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	id, err := catalog.SaveCatalogBeerWithCategories(ctx, pool, CatalogBeerWithSaison(), []string{"IPA", "赛松"})
 	if err != nil {

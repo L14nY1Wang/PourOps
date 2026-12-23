@@ -12,11 +12,12 @@ import (
 
 	"pourops/internal/event"
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func TestUntapSummaryKegListFiltersAndEventBus(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, cfgStore, bus := newTestService(t, pool)
 	ctx := platform.WithActor(context.Background(), "boss")
 
@@ -194,7 +195,7 @@ func TestUntapSummaryKegListFiltersAndEventBus(t *testing.T) {
 }
 
 func TestEditBeerUnifiedLayoutAndKegRefSpec(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, _ := newTestService(t, pool)
 	ctx := platform.WithActor(context.Background(), "boss")
 

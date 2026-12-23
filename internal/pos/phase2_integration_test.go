@@ -13,6 +13,7 @@ import (
 
 	"pourops/internal/inventory"
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
@@ -20,7 +21,7 @@ import (
 
 // TestPreUntapOrderCheckoutAndPostUntapRejected 验证 P1-1：换桶结桶前已加购的挂单仍可核销，结桶后新加购不能核销到旧桶，且记录成本快照。
 func TestPreUntapOrderCheckoutAndPostUntapRejected(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "staff")
 
 	var beerID, kegID int64
@@ -77,7 +78,7 @@ func TestPreUntapOrderCheckoutAndPostUntapRejected(t *testing.T) {
 
 // TestCrossOrderDeterministicLockingNoDeadlock 验证 P1-2：交叉顺序点相同两桶与两零售 SKU 并发结账绝不死锁。
 func TestCrossOrderDeterministicLockingNoDeadlock(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	kegA := seedKeg(t, pool, 4000)
@@ -130,7 +131,7 @@ func TestCrossOrderDeterministicLockingNoDeadlock(t *testing.T) {
 
 // TestPayIdempotencyExpectedTotalAndSpotBounds 验证 P2-7, P2-9, P2-20, P3-15, P3-22 与超卖提醒。
 func TestPayIdempotencyExpectedTotalAndSpotBounds(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	var beerID, kegID int64
@@ -247,7 +248,7 @@ func (slowPrinter) Print(ctx context.Context, _ Receipt) error {
 }
 
 func TestPosSpotEmptyDeleteStaleIdempotencyAndNoStore(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "staff")
 
 	if got := SpotLabel("temp-2"); got != "临时 2" {

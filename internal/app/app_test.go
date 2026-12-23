@@ -2,10 +2,13 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,12 +22,16 @@ import (
 	"pourops/internal/report"
 	"pourops/internal/screen"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 )
 
-// TestAllTemplatesRender 验证全部 24 个内嵌模板均可在真实静态资源清单下零报错渲染并输出资源哈希。
+// TestAllTemplatesRender 验证全部 25 个内嵌模板均可在真实静态资源清单下零报错渲染并输出资源哈希。
 func TestAllTemplatesRender(t *testing.T) {
+	if len(ui.DefaultPageFiles) != 25 {
+		t.Fatalf("len(ui.DefaultPageFiles) = %d, want 25", len(ui.DefaultPageFiles))
+	}
 	assets, err := NewAssets()
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +119,41 @@ func TestAllTemplatesRender(t *testing.T) {
 				CupSizes: report.CupSizePreference{SmallCups: 10, MediumCups: 42, LargeCups: 10},
 				Spots:    report.SpotPreference{BarCups: 24, BarTopCat: "IPA", TableCups: 20, TableTopCat: "西打"},
 			},
+			Campaign: report.CampaignInsights{
+				PassPlans: []report.PassPlanCampaignRow{
+					{PlanID: 1, PlanName: "31天畅饮月卡（每日1杯）", BenefitType: "free_quota", IssuedCount: 3, SalesCashCents: 89700, RedeemedCups: 12, RecognizedCents: 11580, BreakageCents: 2000, PourCostCents: 4200, NetProfitCents: 9380, MarginPct: 69.1, DeferredLiabilityCents: 76120},
+				},
+				FreeFlows: []report.FreeFlowCampaignRow{
+					{RuleID: 2, RuleName: "晚间单人畅饮", Sessions: 4, RevenueCents: 79200, Cups: 16, ML: 5280, PourCostCents: 24000, NetProfitCents: 55200, MarginPct: 69.7},
+				},
+				Discounts: []report.DiscountCampaignRow{
+					{RuleID: 3, RuleName: "95 折", Kind: "percent", UseCount: 6, GrossCents: 100000, DiscountCents: 5000, NetRevenueCents: 95000, CostCents: 36000, NetProfitCents: 59000, MarginPct: 62.1},
+				},
+				StoredValue: report.StoredValueCampaignSummary{
+					RechargeCount:                  2,
+					RechargeCashCents:              80000,
+					BonusGrantedCents:              7000,
+					PrincipalConsumedCents:         30000,
+					BonusConsumedCents:             2000,
+					CurrentPrincipalLiabilityCents: 50000,
+					CurrentBonusBalanceCents:       5000,
+				},
+				TotalRecognizedCents:            187780,
+				TotalCostCents:                  64200,
+				TotalProfitCents:                123580,
+				TotalPassBreakageCents:          2000,
+				TotalPassDeferredLiabilityCents: 76120,
+				HasData:                         true,
+			},
 		}, []string{"销售走势", "客户群分析", "按日销售明细", `id="salesChart"`, `id="audienceChart"`, `id="audience-data"`, `data-audience-type="radar"`, `data-audience-metric="profit"`, "按毛利", "IPA", "西打", "2026-11-23"}, false},
+		{"catalog", "admin/catalog.html", "layout", &catalog.CatalogPage{
+			Layout:      ui.Layout{Title: "历史酒单", Nav: "catalog", Me: me, Categories: platform.Categories},
+			Q:           "树屋",
+			Category:    "IPA",
+			Items:       []catalog.CatalogBeer{{ID: 1, Brewery: "树屋", Name: "尤利乌斯", Style: "IPA - Hazy", Category: "IPA", ABV: &abv, IBU: &ibu, UT: &ut, CapacityML: 20000, CostCents: 120000, Price150: 2800, Price330: 5800, Price500: 7800}},
+			TotalCount:  12,
+			PosterStats: catalog.PosterDirStats{Count: 5, TotalBytes: 256 * 1024},
+		}, []string{"历史酒单", `/admin/catalog/cleanup-posters`, `/admin/settings/catalog/export?format=json`, `/admin/settings/catalog/export?format=csv`, `/admin/settings/catalog/export?format=zip`, "尤利乌斯", "256.0 KB"}, false},
 		{"beers", "admin/beers.html", "layout", &inventory.BeerListPage{
 			Layout: ui.Layout{Title: "酒单 · 桶装", Nav: "beers", Me: me}, NextNo: 2, Pricing: pricing,
 			Rows: []inventory.BeerRow{{Beer: beer, Keg: &keg, Stock: 2}, {Beer: beer, LastKeg: &finKeg}},
@@ -521,20 +562,49 @@ func TestNewHandlerSmoke(t *testing.T) {
 		t.Fatalf("GET /screen = %d loc=%q", recScreenRedir.Code, recScreenRedir.Header().Get("Location"))
 	}
 
-	// 3. GET /admin/login -> 200; 受保护路由 /admin/analytics 未登录应重定向到 /admin/login
+	// 3. GET /admin/login -> 200 及安全响应头验证；受保护路由未登录应重定向到 /admin/login
 	recLogin := httptest.NewRecorder()
 	h.ServeHTTP(recLogin, httptest.NewRequest(http.MethodGet, "/admin/login", nil))
 	if recLogin.Code != http.StatusOK || !strings.Contains(recLogin.Body.String(), "/static/css/admin.bundle.css?v=") {
 		t.Fatalf("GET /admin/login = %d", recLogin.Code)
 	}
-	for _, path := range []string{"/admin/analytics", "/admin/settings", "/admin/settings/catalog/export", "/admin/members", "/admin/passes", "/admin/discounts", "/pos/members/search"} {
+	assertSecurityHeaders(t, "GET /admin/login", recLogin)
+	assertSecurityHeaders(t, "GET /screen/", recScreen)
+
+	for _, path := range []string{
+		"/admin/analytics",
+		"/admin/catalog",
+		"/admin/settings",
+		"/admin/settings/catalog/export",
+		"/admin/settings/catalog/export?format=json",
+		"/admin/members",
+		"/admin/passes",
+		"/admin/discounts",
+		"/pos/members/search",
+	} {
 		recAnon := httptest.NewRecorder()
 		h.ServeHTTP(recAnon, httptest.NewRequest(http.MethodGet, path, nil))
 		if recAnon.Code != http.StatusSeeOther || recAnon.Header().Get("Location") != "/admin/login" {
 			t.Fatalf("GET %s 未登录应 303 -> /admin/login，实际 %d loc=%q", path, recAnon.Code, recAnon.Header().Get("Location"))
 		}
+		assertSecurityHeaders(t, "GET "+path, recAnon)
 	}
-	for _, postPath := range []string{"/admin/settings/general", "/admin/settings/spots", "/admin/settings/webhook", "/admin/settings/categories/add", "/admin/settings/catalog/import", "/admin/members", "/admin/passes/plans", "/admin/discounts/rules", "/pos/temp/add", "/pos/temp/remove", "/pos/members/quick"} {
+	for _, postPath := range []string{
+		"/admin/settings/general",
+		"/admin/settings/spots",
+		"/admin/settings/webhook",
+		"/admin/settings/categories/add",
+		"/admin/settings/catalog/import",
+		"/admin/catalog/1/delete",
+		"/admin/catalog/cleanup-posters",
+		"/admin/records/payment/1/refund",
+		"/admin/members",
+		"/admin/passes/plans",
+		"/admin/discounts/rules",
+		"/pos/temp/add",
+		"/pos/temp/remove",
+		"/pos/members/quick",
+	} {
 		recCatAnon := httptest.NewRecorder()
 		h.ServeHTTP(recCatAnon, httptest.NewRequest(http.MethodPost, postPath, nil))
 		if recCatAnon.Code != http.StatusSeeOther || recCatAnon.Header().Get("Location") != "/admin/login" {
@@ -563,7 +633,7 @@ func TestNewHandlerSmoke(t *testing.T) {
 		}
 	}
 
-	// 5. 跨站 POST 被 CrossOriginProtect 拦截 -> 403
+	// 5. 跨站 POST 被 CrossOriginProtect 拦截 -> 403，且最外层 SecurityHeaders 仍生效
 	reqCSRF := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("username=boss"))
 	reqCSRF.Host = "pourops.example:8080"
 	reqCSRF.Header.Set("Origin", "https://evil.example")
@@ -572,10 +642,24 @@ func TestNewHandlerSmoke(t *testing.T) {
 	if recCSRF.Code != http.StatusForbidden {
 		t.Fatalf("跨站 POST 应 403，得到 %d", recCSRF.Code)
 	}
+	assertSecurityHeaders(t, "403 CSRF", recCSRF)
+}
+
+func assertSecurityHeaders(t *testing.T, label string, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("%s X-Frame-Options = %q, want DENY", label, got)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("%s X-Content-Type-Options = %q, want nosniff", label, got)
+	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("%s Referrer-Policy = %q, want same-origin", label, got)
+	}
 }
 
 func TestStaffBlockedFromAdminRoutes(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	uid, err := auth.SaveUser(ctx, pool, auth.User{Username: "staff_smoke", Role: auth.RoleStaff, Active: true}, "secret123")
@@ -617,7 +701,7 @@ func TestStaffBlockedFromAdminRoutes(t *testing.T) {
 		Value: auth.NewService(pool, secret, nil).SignSession(u.ID, u.AuthVersion, time.Now().Add(time.Hour)),
 	}
 
-	for _, path := range []string{"/admin/", "/admin/analytics", "/admin/members", "/admin/passes", "/admin/discounts", "/admin/settings"} {
+	for _, path := range []string{"/admin/", "/admin/analytics", "/admin/catalog", "/admin/members", "/admin/passes", "/admin/discounts", "/admin/settings", "/admin/settings/catalog/export?format=json"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
@@ -626,7 +710,7 @@ func TestStaffBlockedFromAdminRoutes(t *testing.T) {
 			t.Fatalf("店员 GET %s 应被拦截跳转 /pos/，实际 %d loc=%q", path, rec.Code, rec.Header().Get("Location"))
 		}
 	}
-	for _, postPath := range []string{"/admin/members", "/admin/passes/plans", "/admin/discounts/rules", "/admin/settings/general"} {
+	for _, postPath := range []string{"/admin/catalog/1/delete", "/admin/catalog/cleanup-posters", "/admin/records/payment/1/refund", "/admin/members", "/admin/passes/plans", "/admin/discounts/rules", "/admin/settings/general"} {
 		req := httptest.NewRequest(http.MethodPost, postPath, nil)
 		req.AddCookie(cookie)
 		rec := httptest.NewRecorder()
@@ -642,5 +726,162 @@ func TestStaffBlockedFromAdminRoutes(t *testing.T) {
 	h.ServeHTTP(recPOS, reqPOS)
 	if recPOS.Code != http.StatusOK {
 		t.Fatalf("店员访问 /pos/ 应返回 200，实际 %d", recPOS.Code)
+	}
+}
+
+func TestNewHandlerWiringAndBossNewRoutes(t *testing.T) {
+	pool := testutil.NewTestPool(t, migrations.FS)
+	ctx := context.Background()
+
+	uid, err := auth.SaveUser(ctx, pool, auth.User{Username: "boss_wire", Role: auth.RoleBoss, Active: true}, "secret123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := auth.GetUser(ctx, pool, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assets, err := NewAssets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsStore := settings.NewSettingsStore(pool, "PourOps")
+	if err := settingsStore.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bus := event.NewEventBus()
+	defer bus.Close(t.Context())
+	var screenChangedCount atomic.Int64
+	bus.Subscribe(func(event.Event) {
+		screenChangedCount.Add(1)
+	}, event.EventScreenChanged)
+
+	screenHub := screen.NewHub(bus)
+	renderer := NewRenderer(assets, settingsStore.Brand)
+	posters, err := catalog.NewPosterStore(filepath.Join(t.TempDir(), "posters"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	h := NewHandler(Deps{
+		Pool:         pool,
+		Settings:     settingsStore,
+		Bus:          bus,
+		ScreenHub:    screenHub,
+		Assets:       assets,
+		Renderer:     renderer,
+		Posters:      posters,
+		Secret:       secret,
+		JiuheBaseURL: "https://mall.jiuhehe.com/api",
+	})
+	cookie := &http.Cookie{
+		Name:  auth.SessionCookie,
+		Value: auth.NewService(pool, secret, nil).SignSession(u.ID, u.AuthVersion, time.Now().Add(time.Hour)),
+	}
+
+	// 1. GET /admin/catalog -> 200 OK，验证 catalogSvc.SetRenderer 与 25 套模板接线
+	reqCatalog := httptest.NewRequest(http.MethodGet, "/admin/catalog", nil)
+	reqCatalog.AddCookie(cookie)
+	recCatalog := httptest.NewRecorder()
+	h.ServeHTTP(recCatalog, reqCatalog)
+	if recCatalog.Code != http.StatusOK || !strings.Contains(recCatalog.Body.String(), "历史酒单") {
+		t.Fatalf("GET /admin/catalog = %d bodyLen=%d", recCatalog.Code, recCatalog.Body.Len())
+	}
+	assertSecurityHeaders(t, "GET /admin/catalog", recCatalog)
+
+	// 2. GET /admin/settings/catalog/export?format=json -> 200 JSON 导出
+	reqExport := httptest.NewRequest(http.MethodGet, "/admin/settings/catalog/export?format=json", nil)
+	reqExport.AddCookie(cookie)
+	recExport := httptest.NewRecorder()
+	h.ServeHTTP(recExport, reqExport)
+	if recExport.Code != http.StatusOK || !strings.Contains(recExport.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("GET /admin/settings/catalog/export?format=json = %d ct=%q", recExport.Code, recExport.Header().Get("Content-Type"))
+	}
+	var exported map[string]any
+	if err := json.Unmarshal(recExport.Body.Bytes(), &exported); err != nil {
+		t.Fatalf("export json unmarshal failed: %v", err)
+	}
+	assertSecurityHeaders(t, "GET /admin/settings/catalog/export?format=json", recExport)
+
+	// 3. GET /admin/analytics -> 200 OK（含 CampaignInsights 聚合路径）
+	reqAnalytics := httptest.NewRequest(http.MethodGet, "/admin/analytics", nil)
+	reqAnalytics.AddCookie(cookie)
+	recAnalytics := httptest.NewRecorder()
+	h.ServeHTTP(recAnalytics, reqAnalytics)
+	if recAnalytics.Code != http.StatusOK || !strings.Contains(recAnalytics.Body.String(), "销售走势") {
+		t.Fatalf("GET /admin/analytics = %d bodyLen=%d", recAnalytics.Code, recAnalytics.Body.Len())
+	}
+	assertSecurityHeaders(t, "GET /admin/analytics", recAnalytics)
+
+	// 4. POST /admin/records/payment/{id}/refund -> 路由命中并走业务校验重定向
+	reqRefund := httptest.NewRequest(http.MethodPost, "/admin/records/payment/999999/refund", strings.NewReader("note=test"))
+	reqRefund.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqRefund.AddCookie(cookie)
+	recRefund := httptest.NewRecorder()
+	h.ServeHTTP(recRefund, reqRefund)
+	if recRefund.Code != http.StatusSeeOther || recRefund.Header().Get("Location") != "/admin/records" {
+		t.Fatalf("POST /admin/records/payment/999999/refund = %d loc=%q", recRefund.Code, recRefund.Header().Get("Location"))
+	}
+	assertSecurityHeaders(t, "POST /admin/records/payment/999999/refund", recRefund)
+
+	// 5. settingsSvc.SetEventBus 接线：变更品牌名广播 EventScreenChanged
+	before := screenChangedCount.Load()
+	form := url.Values{
+		"brand":                {"北岸精酿测试"},
+		"default_sellable_pct": {"80"},
+		"default_margin_pct":   {"50"},
+	}
+	reqBrand := httptest.NewRequest(http.MethodPost, "/admin/settings/general", strings.NewReader(form.Encode()))
+	reqBrand.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqBrand.AddCookie(cookie)
+	recBrand := httptest.NewRecorder()
+	h.ServeHTTP(recBrand, reqBrand)
+	if recBrand.Code != http.StatusSeeOther {
+		t.Fatalf("POST /admin/settings/general = %d", recBrand.Code)
+	}
+	if screenChangedCount.Load() <= before {
+		t.Fatalf("brand update should broadcast EventScreenChanged via settingsSvc.SetEventBus")
+	}
+
+	// 6. deps.Settings.SetSpotsShrinkChecker(pos.ShrinkFixedSpotsCheckTx) 接线：有未结消费的超界吧台禁止缩容
+	oid, err := pos.EnsureOrder(ctx, pool, "bar-3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pos.AddOrderItem(ctx, pool, oid, "retail", 1, "测试商品", 2000, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := settingsStore.SaveSpots(ctx, 2, 4); err == nil {
+		t.Fatalf("shrinking bar_count below busy bar-3 should fail via pos.ShrinkFixedSpotsCheckTx")
+	}
+
+	// 7. deps.Posters.SetOnLocalized 接线：远程酒标本地化成功后触发 EventScreenChanged
+	samplePNG := []byte{
+		0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n',
+		0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+		0x00, 0x00, 0x00, 0x0A, 'I', 'D', 'A', 'T',
+		0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05,
+		0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+		0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D',
+		0xAE, 0x42, 0x60, 0x82,
+	}
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(samplePNG)
+	}))
+	defer imgSrv.Close()
+	posters.SetHTTPClientForTest(imgSrv.Client(), true)
+	if _, err := pool.Exec(ctx, `insert into beer_catalog (brewery, name, poster_url) values ('TestBrew', 'TestIPA', $1)`, imgSrv.URL+"/p.png"); err != nil {
+		t.Fatal(err)
+	}
+	beforeLoc := screenChangedCount.Load()
+	if n := catalog.LocalizeAllPosters(ctx, pool, posters); n != 1 {
+		t.Fatalf("LocalizeAllPosters = %d, want 1", n)
+	}
+	if screenChangedCount.Load() <= beforeLoc {
+		t.Fatalf("poster localization should broadcast EventScreenChanged via deps.Posters.SetOnLocalized")
 	}
 }

@@ -138,3 +138,24 @@ func TestRendererCacheControlAndScreenIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultPageFilesIncludesCatalogAndExactCount(t *testing.T) {
+	const wantCount = 25
+	if len(DefaultPageFiles) != wantCount {
+		t.Fatalf("len(DefaultPageFiles) = %d, want %d", len(DefaultPageFiles), wantCount)
+	}
+	seen := make(map[string]bool, len(DefaultPageFiles))
+	hasCatalog := false
+	for _, f := range DefaultPageFiles {
+		if seen[f] {
+			t.Fatalf("duplicate page file in DefaultPageFiles: %s", f)
+		}
+		seen[f] = true
+		if f == "admin/catalog.html" {
+			hasCatalog = true
+		}
+	}
+	if !hasCatalog {
+		t.Fatalf("DefaultPageFiles missing admin/catalog.html")
+	}
+}

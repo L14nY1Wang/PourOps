@@ -15,6 +15,7 @@ import (
 	"pourops/internal/catalog"
 	"pourops/internal/event"
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -49,7 +50,7 @@ func TestOperationActorFromContext(t *testing.T) {
 }
 
 func TestPurchaseLogsAndRollsBack(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	id, err := PurchaseBeerTx(ctx, pool, catalog.Beer{Brewery: "测试厂", Name: "流水进货 IPA"}, 2, 20000, 12345)
@@ -81,7 +82,7 @@ func TestPurchaseLogsAndRollsBack(t *testing.T) {
 }
 
 func TestManualSaleAndVoid(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "manager")
 	beerID := invSeedBeer(t, pool, "流水售出 IPA")
 	if err := PurchaseKegs(ctx, pool, beerID, 1, 20000, 5000); err != nil {
@@ -127,7 +128,7 @@ func TestManualSaleAndVoid(t *testing.T) {
 }
 
 func TestTapUntapOnlyRealTransitions(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 	beerID := invSeedBeer(t, pool, "流水开桶 IPA")
 	if err := PurchaseKegs(ctx, pool, beerID, 2, 20000, 5000); err != nil {
@@ -213,7 +214,7 @@ func TestTapUntapOnlyRealTransitions(t *testing.T) {
 }
 
 func TestRetailLedgerAndLowStockEvent(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, bus := newTestService(t, pool)
 	ctx := platform.WithActor(context.Background(), "boss")
 
@@ -301,7 +302,7 @@ func TestRetailLedgerAndLowStockEvent(t *testing.T) {
 }
 
 func TestKegEditTransitions(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 	beerID := invSeedBeer(t, pool, "流水编辑桶 IPA")
 

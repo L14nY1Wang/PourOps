@@ -62,6 +62,9 @@ func main() {
 	if err := auth.SeedBoss(ctx, pool); err != nil {
 		log.Fatalf("初始化 BOSS 账号失败: %v", err)
 	}
+	if err := auth.ValidateTwoFactorStartup(ctx, pool); err != nil {
+		log.Fatalf("两步验证配置校验失败: %v", err)
+	}
 
 	settingsStore := settings.NewSettingsStore(pool, brand)
 	if err := settingsStore.Refresh(ctx); err != nil {
@@ -77,18 +80,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化酒标存储失败: %v", err)
 	}
-	startupCtx, startupCancel := context.WithCancel(ctx)
-	defer startupCancel()
-	var startupWG sync.WaitGroup
-	startupWG.Add(1)
-	go func() {
-		defer startupWG.Done()
-		locCtx, cancel := context.WithTimeout(startupCtx, 2*time.Minute)
-		defer cancel()
-		if n := catalog.LocalizeAllPosters(locCtx, pool, posterStore); n > 0 {
-			log.Printf("已将 %d 个远程酒标本地化保存到 %s", n, posterStore.Dir())
-		}
-	}()
 
 	assets, err := app.NewAssets()
 	if err != nil {
@@ -108,6 +99,19 @@ func main() {
 		Secret:       secret,
 		JiuheBaseURL: jiuheBaseURL,
 	})
+
+	startupCtx, startupCancel := context.WithCancel(ctx)
+	defer startupCancel()
+	var startupWG sync.WaitGroup
+	startupWG.Add(1)
+	go func() {
+		defer startupWG.Done()
+		locCtx, cancel := context.WithTimeout(startupCtx, 2*time.Minute)
+		defer cancel()
+		if n := catalog.LocalizeAllPosters(locCtx, pool, posterStore); n > 0 {
+			log.Printf("已将 %d 个远程酒标本地化保存到 %s", n, posterStore.Dir())
+		}
+	}()
 
 	srv := &http.Server{
 		Addr:              addr,

@@ -17,11 +17,12 @@ import (
 
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func TestMemberLifecycleRechargePassAndRenewal(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	// 1. 建档自动生成卡号，重复手机号拦截
@@ -118,7 +119,7 @@ func postForm(handler http.HandlerFunc, ctx context.Context, path string, form u
 }
 
 func TestDiscountRuleSaveCompAndInactiveCreation(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 	svc := NewService(pool, nil, nil, nil)
 
@@ -204,7 +205,7 @@ func TestDiscountRuleSaveCompAndInactiveCreation(t *testing.T) {
 }
 
 func TestDeleteDiscountRuleBlocksReferenced(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	payRuleID, err := SaveDiscountRule(ctx, pool, DiscountRule{
@@ -282,7 +283,7 @@ func TestDeleteDiscountRuleBlocksReferenced(t *testing.T) {
 }
 
 func TestResolveNextTierPreservesManualVIP(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	tiers, err := ListTiers(ctx, pool, true)
@@ -414,7 +415,7 @@ func TestResolveNextTierPreservesManualVIP(t *testing.T) {
 }
 
 func TestExhaustedTotalLimitPassRepurchaseAndSelection(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	planID, err := SavePassPlan(ctx, pool, PassPlan{
@@ -528,7 +529,7 @@ func TestExhaustedTotalLimitPassRepurchaseAndSelection(t *testing.T) {
 }
 
 func TestAutoMemberNoCollisionAvoidsError(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	// 1 号会员手工占用 "M000002"
@@ -564,7 +565,7 @@ func TestAutoMemberNoCollisionAvoidsError(t *testing.T) {
 }
 
 func TestAdjustBalanceAndPointsIdemAndOverflow(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	mID, err := QuickCreateMember(ctx, pool, "调账幂等测试", "13500135001")
@@ -638,7 +639,7 @@ func TestAdjustBalanceAndPointsIdemAndOverflow(t *testing.T) {
 }
 
 func TestLoyaltyConfigSaveClearsPresetsAcrossRefresh(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	st := settings.NewSettingsStore(pool, "PourOps")
@@ -717,7 +718,7 @@ func TestLoyaltyConfigSaveClearsPresetsAcrossRefresh(t *testing.T) {
 }
 
 func TestPassRecognitionRefundBalanceAndQueueShift(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	mID, err := QuickCreateMember(ctx, pool, "退卡排队测试", "13800138111")
@@ -895,7 +896,7 @@ func TestPassRecognitionRefundBalanceAndQueueShift(t *testing.T) {
 }
 
 func TestReverseCheckoutLoyaltyTxFullReversalAndVIPProtection(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	// 1. 普通会员储值 + 积分 + 月卡 + 消费达标升档常客，随后整笔退单完整冲正并降回普通等级
@@ -1048,7 +1049,7 @@ func TestReverseCheckoutLoyaltyTxFullReversalAndVIPProtection(t *testing.T) {
 }
 
 func TestSearchMembersForStaffBlocksOracleAndEnumeration(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	m1, err := QuickCreateMember(ctx, pool, "张三丰", "13812348000")
@@ -1097,7 +1098,7 @@ func TestSearchMembersForStaffBlocksOracleAndEnumeration(t *testing.T) {
 }
 
 func TestMultiPassSmartSelectionAndOverviewFilter(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	mID, err := QuickCreateMember(ctx, pool, "多卡会员", "13800138333")
@@ -1214,7 +1215,7 @@ func TestMultiPassSmartSelectionAndOverviewFilter(t *testing.T) {
 }
 
 func TestConcurrentApplyCheckoutGuardAndIdemKindIsolation(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	mID, err := QuickCreateMember(ctx, pool, "并发与幂等隔离", "13800138444")
@@ -1363,7 +1364,7 @@ func TestConcurrentApplyCheckoutGuardAndIdemKindIsolation(t *testing.T) {
 }
 
 func TestAuditLogsStrictPayMethodAndPassPlanNormalization(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), "boss")
 
 	// 1. 非法非空收款方式必须报错，空串仍默认 qr

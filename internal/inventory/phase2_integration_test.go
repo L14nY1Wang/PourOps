@@ -13,13 +13,14 @@ import (
 	"pourops/internal/catalog"
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
 )
 
 func TestDeleteKegAndDeletePourSafety(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 	beerID := invSeedBeer(t, pool, "保护测试 IPA")
 
@@ -106,7 +107,7 @@ func TestDeleteKegAndDeletePourSafety(t *testing.T) {
 }
 
 func TestSaveRetailOptimisticConcurrencyAndSoftDelete(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	// 新建 0 库存商品不应误触发 LowStockItem。
@@ -170,7 +171,7 @@ func TestSaveRetailOptimisticConcurrencyAndSoftDelete(t *testing.T) {
 }
 
 func TestSaveKegStateMachineAndCapacityCostLog(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 	beerID := invSeedBeer(t, pool, "状态机测试")
 	otherBeerID := invSeedBeer(t, pool, "另一款酒")
@@ -239,7 +240,7 @@ func TestRetailSaveFailPreservesExpectedStockAndKegCostInput(t *testing.T) {
 		t.Fatalf("CostInput(0) = %q, want empty", got)
 	}
 
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc := NewService(pool, ui.MustRenderer(web.TemplatesFS, nil, func() string { return "PourOps" }),
 		settings.NewSettingsStore(nil, "PourOps"), nil, nil)
 
@@ -267,7 +268,7 @@ func TestRetailSaveFailPreservesExpectedStockAndKegCostInput(t *testing.T) {
 }
 
 func TestKegSaveScreenOffPaginationInvalidTimeAndRetailEmptyStock(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 	renderer := ui.MustRenderer(web.TemplatesFS, nil, func() string { return "PourOps" })
 	svc := NewService(pool, renderer, settings.NewSettingsStore(nil, "PourOps"), nil, nil)

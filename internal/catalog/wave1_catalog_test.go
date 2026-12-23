@@ -15,6 +15,7 @@ import (
 
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
@@ -61,7 +62,7 @@ func TestCatalogTemplateRendersWithoutInlineHandlers(t *testing.T) {
 }
 
 func TestCatalogExportFormatsAndManagementHandlers(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	cfg := settings.NewSettingsStore(pool, "PourOps")
 	store, err := NewPosterStore(t.TempDir())
@@ -164,7 +165,7 @@ func TestCatalogExportFormatsAndManagementHandlers(t *testing.T) {
 }
 
 func TestToggleBeerRequiresActiveKegForOnScreen(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	beerID, err := SaveBeer(ctx, pool, Beer{
@@ -211,7 +212,7 @@ func TestToggleBeerRequiresActiveKegForOnScreen(t *testing.T) {
 }
 
 func TestLocalizeAllPostersTriggersOnChangedCallback(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	store, err := NewPosterStore(t.TempDir())
 	if err != nil {

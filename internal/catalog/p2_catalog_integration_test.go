@@ -22,11 +22,12 @@ import (
 
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func TestCleanupUnusedPostersSerializedByAdvisoryLock(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	store, err := NewPosterStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +112,7 @@ func TestZIPCodecEncodeToStreamingAndBounds(t *testing.T) {
 }
 
 func TestImportWithDeletedCategoryPreservesExistingAndFallsBackNew(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	cfg := settings.NewSettingsStore(pool, "PourOps")
 	if err := cfg.Refresh(ctx); err != nil {
@@ -176,7 +177,7 @@ func TestImportWithDeletedCategoryPreservesExistingAndFallsBackNew(t *testing.T)
 }
 
 func TestExportDoesNotDialOrMutateAndImportLocalizesAsync(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	cfg := settings.NewSettingsStore(pool, "PourOps")
 	store, err := NewPosterStore(t.TempDir())
@@ -308,7 +309,7 @@ func TestMigration0013CategoryAlignmentParity(t *testing.T) {
 			continue
 		}
 		sqlBytes, _ := fs.ReadFile(migrations.FS, name)
-		if err := platform.MigrateOneForTest(ctx, conn, name, string(sqlBytes)); err != nil {
+		if err := testutil.MigrateOneForTest(ctx, conn, name, string(sqlBytes)); err != nil {
 			t.Fatalf("migrate %s: %v", name, err)
 		}
 	}
@@ -323,7 +324,7 @@ func TestMigration0013CategoryAlignmentParity(t *testing.T) {
 	}
 
 	sql0013, _ := fs.ReadFile(migrations.FS, "0013_integrity_indexes_and_fixes.sql")
-	if err := platform.MigrateOneForTest(ctx, conn, "0013_integrity_indexes_and_fixes.sql", string(sql0013)); err != nil {
+	if err := testutil.MigrateOneForTest(ctx, conn, "0013_integrity_indexes_and_fixes.sql", string(sql0013)); err != nil {
 		t.Fatalf("0013: %v", err)
 	}
 
@@ -351,7 +352,7 @@ func TestMigration0013CategoryAlignmentParity(t *testing.T) {
 }
 
 func TestCleanupUnusedPostersRunsAfterClientCancel(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	store, err := NewPosterStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -370,7 +371,7 @@ func TestCleanupUnusedPostersRunsAfterClientCancel(t *testing.T) {
 }
 
 func TestImportRollbackPreservesSharedPosterAndDeletesOrphan(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	store, err := NewPosterStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -446,7 +447,7 @@ func TestImportRollbackPreservesSharedPosterAndDeletesOrphan(t *testing.T) {
 }
 
 func TestUpsertCatalogNormalizesCategoryAndConcurrentDedup(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	store, err := NewPosterStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

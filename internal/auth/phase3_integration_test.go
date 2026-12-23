@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
@@ -76,7 +77,7 @@ func TestValidateUsernameAndDuplicateUserErr(t *testing.T) {
 		t.Fatalf("validateUsername(' bar_01 ') = (%q, %v), want ('bar_01', nil)", got, err)
 	}
 
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	if _, err := SaveUser(ctx, pool, User{Username: "boss1", Role: RoleBoss, Active: true}, "secret1"); err != nil {
 		t.Fatalf("first SaveUser: %v", err)
@@ -91,7 +92,7 @@ func TestValidateUsernameAndDuplicateUserErr(t *testing.T) {
 }
 
 func TestSecondFactorRateLimitAndProgressiveLockout(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc := login2FAServer(pool)
 	ctx := context.Background()
 
@@ -146,7 +147,7 @@ func TestSecondFactorRateLimitAndProgressiveLockout(t *testing.T) {
 }
 
 func TestAccountLogoutAllBossReset2FAAndCookieSecure(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc := NewService(pool, []byte("test-secret"), testLoginRenderer())
 	mux := http.NewServeMux()
 	svc.RegisterRoutes(mux)
@@ -210,7 +211,7 @@ func TestAccountLogoutAllBossReset2FAAndCookieSecure(t *testing.T) {
 }
 
 func TestAuthRuneLimitPasswordMaxAndRequireBossMsg(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc := NewService(pool, []byte("test-secret"), ui.MustRenderer(web.TemplatesFS, nil, func() string { return "PourOps" }))
 	mux := http.NewServeMux()
 	svc.RegisterRoutes(mux)

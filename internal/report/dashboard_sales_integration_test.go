@@ -14,6 +14,7 @@ import (
 
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
@@ -130,7 +131,7 @@ func salesSeed(t *testing.T, pool *pgxpool.Pool) {
 }
 
 func TestLoadSalesInsightsAndDashboardHTTP(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	salesSeed(t, pool)
 

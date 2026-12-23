@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -52,7 +53,7 @@ func newPOSPayment(t *testing.T, pool *pgxpool.Pool, order int64, cents int, at 
 }
 
 func TestPOSInsightsPaymentsOnly(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	cst := platform.ReportZone
 	start := time.Date(2026, 3, 10, 7, 0, 0, 0, cst)
 	end := start.AddDate(0, 0, 1) // 次日 07:00
@@ -142,7 +143,7 @@ func TestPOSInsightsPaymentsOnly(t *testing.T) {
 }
 
 func TestPOSInsightsEmptyDay(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	cst := platform.ReportZone
 	day := time.Date(2026, 3, 10, 7, 0, 0, 0, cst)
 

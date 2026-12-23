@@ -20,6 +20,7 @@ import (
 	"pourops/internal/event"
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -94,7 +95,7 @@ func TestPromoEconomicsAndSeparatedSummary(t *testing.T) {
 }
 
 func TestDeadlockBPosterBeforeBeerLockOrder(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	store, err := catalog.NewPosterStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -182,7 +183,7 @@ func TestDeadlockBPosterBeforeBeerLockOrder(t *testing.T) {
 }
 
 func TestUntapClockTimestampAndUnpaidOrderGuard(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	beerID := invSeedBeer(t, pool, "竞态保护 IPA")
@@ -245,7 +246,7 @@ func TestUntapClockTimestampAndUnpaidOrderGuard(t *testing.T) {
 }
 
 func TestKegFinishCostFreezeImmutabilityAdjustAndNewTapEvent(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, bus := newTestService(t, pool)
 	ctx := platform.WithActor(context.Background(), "boss")
 
@@ -471,7 +472,7 @@ func assertKegCostConserved(t *testing.T, pool *pgxpool.Pool, kegID int64, wantT
 }
 
 func TestAddPourPromoAndVoidKegPoursConservation(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	beerID := invSeedBeer(t, pool, "畅饮退单测试 IPA")
@@ -596,7 +597,7 @@ func TestAddPourPromoAndVoidKegPoursConservation(t *testing.T) {
 }
 
 func TestTapNumberTakeoverClearOnUntapAndArchiveHandlers(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, _ := newTestService(t, pool)
 	ctx := platform.WithActor(context.Background(), "boss")
 
@@ -683,7 +684,7 @@ func TestTapNumberTakeoverClearOnUntapAndArchiveHandlers(t *testing.T) {
 }
 
 func TestRetailPaymentLinkOverflowAndVoid(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	itemA, _, err := SaveRetail(ctx, pool, RetailItem{
@@ -801,7 +802,7 @@ func TestRetailPaymentLinkOverflowAndVoid(t *testing.T) {
 }
 
 func TestListKegsPageSQLParityWithGoSummary(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	// 构造覆盖全部 3 种状态 × 8 种判定 + 作废售出 + 畅饮出杯的样本集。

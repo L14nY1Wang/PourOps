@@ -10,7 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -144,7 +144,7 @@ func TestSetupCookieEncryptsSecret(t *testing.T) {
 }
 
 func TestConsumeSecondFactorReplayAndRecovery(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	t.Setenv(twoFactorKeyEnv, rfcTestKey())
 	codes, hashes, err := newRecoveryCodes()
 	if err != nil {
@@ -171,7 +171,7 @@ func TestConsumeSecondFactorReplayAndRecovery(t *testing.T) {
 }
 
 func TestConsumeSecondFactorBlocksAfterRepeatedFailures(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	t.Setenv(twoFactorKeyEnv, rfcTestKey())
 	id := seed2FAUser(t, pool, "blocked", rfcSecret, nil)
 
@@ -201,7 +201,7 @@ func TestConsumeSecondFactorBlocksAfterRepeatedFailures(t *testing.T) {
 }
 
 func TestRecoveryCodeWorksWithoutKey(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	t.Setenv(twoFactorKeyEnv, rfcTestKey())
 	codes, hashes, err := newRecoveryCodes()
 	if err != nil {

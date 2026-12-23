@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
@@ -95,7 +96,7 @@ func TestValidateTwoFactorStartupNoPoolAndBadKey(t *testing.T) {
 }
 
 func TestLoginThrottleSingleIPDoesNotLockOutGlobalBoss(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	if _, err := SaveUser(ctx, pool, User{Username: "boss", Role: RoleBoss, Active: true}, "boss-pass-ok"); err != nil {
 		t.Fatalf("SaveUser: %v", err)
@@ -129,7 +130,7 @@ func TestLoginThrottleSingleIPDoesNotLockOutGlobalBoss(t *testing.T) {
 }
 
 func TestPasswordRuneLengthRejectsTwoCJKChars(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	// "密码" 为 6 字节但仅 2 个字符，必须被 SaveUser 与 SeedBoss 拒绝。
@@ -147,7 +148,7 @@ func TestPasswordRuneLengthRejectsTwoCJKChars(t *testing.T) {
 }
 
 func TestBossSelfBypassBlockedLastBossProtectedAndAuditLogged(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	renderer := ui.MustRenderer(web.TemplatesFS, nil, func() string { return "PourOps" })
 	svc := NewService(pool, []byte("test-secret"), renderer)
@@ -265,7 +266,7 @@ func TestBossSelfBypassBlockedLastBossProtectedAndAuditLogged(t *testing.T) {
 }
 
 func TestAccountSecurityLevel4LockoutClearsSession(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	renderer := ui.MustRenderer(web.TemplatesFS, nil, func() string { return "PourOps" })
 	svc := NewService(pool, []byte("test-secret"), renderer)

@@ -9,13 +9,13 @@ import (
 
 	"pourops/internal/catalog"
 	"pourops/internal/event"
-	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func TestPlaylistIncludesMultiCupPrices(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	abv68, abv52, abv42 := 6.8, 5.2, 4.2

@@ -50,7 +50,7 @@ func NewRenderer(assets *ui.AssetManifest, brandFn func() string) *ui.Renderer {
 	return ui.MustRenderer(web.TemplatesFS, assets, brandFn)
 }
 
-// NewHandler 装配全部领域服务、注册路由并套上跨站写请求防护中间件。
+// NewHandler 装配全部领域服务、注册路由并套上安全响应头、跨站写请求防护与请求体限流中间件。
 func NewHandler(deps Deps) http.Handler {
 	mux := http.NewServeMux()
 	if deps.Assets != nil {
@@ -61,6 +61,12 @@ func NewHandler(deps Deps) http.Handler {
 	var catsFn func() []string
 	if deps.Settings != nil {
 		catsFn = deps.Settings.BeerCategories
+		deps.Settings.SetSpotsShrinkChecker(pos.ShrinkFixedSpotsCheckTx)
+	}
+	if deps.Posters != nil && deps.Bus != nil {
+		deps.Posters.SetOnLocalized(func() {
+			deps.Bus.Publish(context.Background(), event.EventScreenChanged, "酒标本地化", nil)
+		})
 	}
 	if deps.Renderer != nil {
 		deps.Renderer.SetCurrentUserFn(authSvc.CurrentUserView)
@@ -71,6 +77,7 @@ func NewHandler(deps Deps) http.Handler {
 	guards := authSvc.Guards()
 
 	catalogSvc := catalog.NewService(deps.Pool, deps.Settings, catalog.NewDefaultCodecRegistryWithOptions(catsFn, deps.Posters), deps.Posters)
+	catalogSvc.SetRenderer(deps.Renderer)
 	localLookup := lookup.NewLocalCatalogProvider(deps.Pool)
 	localLookup.SetCategoriesFn(catsFn)
 	jiuheLookup := lookup.NewJiuheProvider(deps.JiuheBaseURL, nil)
@@ -84,6 +91,7 @@ func NewHandler(deps Deps) http.Handler {
 	posSvc.SetSettingsStore(deps.Settings)
 	reportSvc := report.NewService(deps.Pool, deps.Renderer, deps.Settings)
 	settingsSvc := settings.NewService(deps.Settings, deps.Webhooks, deps.Renderer)
+	settingsSvc.SetEventBus(deps.Bus)
 	settingsSvc.SetCatalogCountFn(func(ctx context.Context) (int, error) {
 		if deps.Pool == nil {
 			return 0, nil
@@ -117,5 +125,5 @@ func NewHandler(deps Deps) http.Handler {
 		"/admin/beers":                   8 << 20,
 		"/admin/settings/catalog/import": 52 << 20,
 	})
-	return platform.CrossOriginProtect(bodyLimits(mux))
+	return platform.SecurityHeaders(platform.CrossOriginProtect(bodyLimits(mux)))
 }

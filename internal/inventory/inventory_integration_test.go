@@ -13,6 +13,7 @@ import (
 
 	"pourops/internal/catalog"
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -54,7 +55,7 @@ func invKegID(t *testing.T, pool *pgxpool.Pool, beerID int64, active bool) int64
 
 // 重复点「上架」不能多开桶；下架只结在售那桶，库存桶留着下次开。
 func TestTapBeerSingleActiveKeg(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	beerID := invSeedBeer(t, pool, "测试 IPA")
 
@@ -98,7 +99,7 @@ func TestTapBeerSingleActiveKeg(t *testing.T) {
 
 // 只有已开未结的桶能记售出；未开、已结、负数一律拒绝。
 func TestAddPourOnlyOnActiveKeg(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	beerID := invSeedBeer(t, pool, "测试世涛")
 
@@ -142,7 +143,7 @@ func TestAddPourOnlyOnActiveKeg(t *testing.T) {
 
 // 保存零售商品时，库存变化要落成真实流水；只改名字不记流水。
 func TestSaveRetailRecordsStockMoves(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	id, _, err := SaveRetail(ctx, pool, RetailItem{
@@ -200,7 +201,7 @@ func TestSaveRetailRecordsStockMoves(t *testing.T) {
 
 // 后台手工编辑不能绕过单在售桶：SaveKeg 与 TapBeer 共用同一把锁和同一条规则。
 func TestSaveKegCannotOpenSecondActiveKeg(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	beerID := invSeedBeer(t, pool, "测试波特")
 	now := time.Now()
@@ -244,7 +245,7 @@ func TestSaveKegCannotOpenSecondActiveKeg(t *testing.T) {
 
 // 有售出记录的酒款禁止删除，以免 cascade 抹掉历史营收；无售出记录的酒款可正常删除。
 func TestDeleteBeerForbiddenWhenHasPours(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, _ := newTestService(t, pool)
 	ctx := platform.WithActor(context.Background(), "boss")
 

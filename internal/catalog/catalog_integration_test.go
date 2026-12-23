@@ -23,6 +23,7 @@ import (
 
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -110,7 +111,7 @@ func TestCatalogMigrationBackfillFromBeersAndKegs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := platform.MigrateOneForTest(ctx, conn, name, string(sqlBytes)); err != nil {
+		if err := testutil.MigrateOneForTest(ctx, conn, name, string(sqlBytes)); err != nil {
 			t.Fatalf("前置迁移 %s 失败: %v", name, err)
 		}
 	}
@@ -134,7 +135,7 @@ func TestCatalogMigrationBackfillFromBeersAndKegs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := platform.MigrateOneForTest(ctx, conn, "0010_beer_catalog.sql", string(sql0010)); err != nil {
+	if err := testutil.MigrateOneForTest(ctx, conn, "0010_beer_catalog.sql", string(sql0010)); err != nil {
 		t.Fatalf("0010 迁移执行失败: %v", err)
 	}
 
@@ -157,7 +158,7 @@ func TestCatalogMigrationBackfillFromBeersAndKegs(t *testing.T) {
 }
 
 func TestCatalogImportModesAndHTTPExportImport(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	cfg := settings.NewSettingsStore(pool, "PourOps")
 	store, err := NewPosterStore(t.TempDir())
 	if err != nil {
@@ -326,7 +327,7 @@ func TestCatalogImportModesAndHTTPExportImport(t *testing.T) {
 }
 
 func TestLocalizeAllPostersDownloadsOnceAndUpdatesBothTables(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	store, err := NewPosterStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -360,7 +361,7 @@ func TestLocalizeAllPostersDownloadsOnceAndUpdatesBothTables(t *testing.T) {
 }
 
 func TestCatalogSaveStrictValidation(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	overInt := 2147483648
 	badABV := 101.0
@@ -387,7 +388,7 @@ func TestCatalogSaveStrictValidation(t *testing.T) {
 }
 
 func TestCatalogImportConcurrentWithUpsertNo23505(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	for _, mode := range []string{"skip", "merge"} {
@@ -545,7 +546,7 @@ func TestMigration0012BeerCategoriesAndDynamicSettings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := platform.MigrateOneForTest(ctx, conn, name, string(sqlBytes)); err != nil {
+		if err := testutil.MigrateOneForTest(ctx, conn, name, string(sqlBytes)); err != nil {
 			t.Fatalf("前置迁移 %s 失败: %v", name, err)
 		}
 	}
@@ -573,7 +574,7 @@ func TestMigration0012BeerCategoriesAndDynamicSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := platform.MigrateOneForTest(ctx, conn, "0012_beer_categories.sql", string(sql0012Bytes)); err != nil {
+	if err := testutil.MigrateOneForTest(ctx, conn, "0012_beer_categories.sql", string(sql0012Bytes)); err != nil {
 		t.Fatalf("0012 迁移执行失败: %v", err)
 	}
 	// 再次直接重跑 0012 SQL 确保幂等。
@@ -595,7 +596,7 @@ func TestMigration0012BeerCategoriesAndDynamicSettings(t *testing.T) {
 	}
 
 	// 动态自定义分类：新增“赛松”可保存；删除预设后编辑原酒款仍可保留，新建则拒绝。
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	cfg := settings.NewSettingsStore(pool, "PourOps")
 	if err := cfg.Refresh(ctx); err != nil {
 		t.Fatal(err)

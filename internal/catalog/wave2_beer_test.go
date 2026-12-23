@@ -6,11 +6,12 @@ import (
 	"testing"
 
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func TestArchiveUnarchiveBeerAndTapNoUniqueness(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	beer1, err := SaveBeer(ctx, pool, Beer{

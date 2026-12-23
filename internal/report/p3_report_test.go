@@ -15,6 +15,7 @@ import (
 	"pourops/internal/platform"
 	"pourops/internal/pos"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
@@ -44,7 +45,7 @@ func insertKegPour(t *testing.T, pool *pgxpool.Pool, kegID int64, cups, ml, amou
 
 // P3-18：概览排除手动停用的有库存商品与软删除商品，但保留库存归零自动下架的售罄告警；LoadOverviewTx 在调用方快照里读，事务外新增的商品不可见。
 func TestLoadOverviewTxFiltersAndSnapshot(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	low := seedRetail(t, pool, 1000, 300, 2) // 低库存 + 成本 300
@@ -122,7 +123,7 @@ func TestLoadOverviewTxFiltersAndSnapshot(t *testing.T) {
 
 // P3-19：没记毫升/杯数的记录归入 UnknownCups，杯型合计仍等于总杯数，成本不受影响。
 func TestAudienceUnknownCupsKeepTotalAligned(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	keg := seedBeerKeg(t, pool, "测试酒厂", "测试IPA", "IPA - Hazy", "IPA", 6.0, 10000)
 
@@ -160,7 +161,7 @@ func TestAudienceUnknownCupsKeepTotalAligned(t *testing.T) {
 // P3-19：AudienceInsights 的杯装成本与 SalesInsights.Draft.Cost 同口径，
 // 只在「营业日 × 分类」粒度舍入，所以最多差 1 分/分类·日（sales 只对日总成本舍入一次）。
 func TestAudienceCostMatchesSalesPourCost(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	ipa := seedBeerKeg(t, pool, "测试酒厂", "测试IPA", "IPA - Hazy", "IPA", 6.0, 10000)
 	cider := seedBeerKeg(t, pool, "测试酒厂", "测试西打", "Dry Cider", "西打", 5.0, 10000)
@@ -195,7 +196,7 @@ func TestAudienceCostMatchesSalesPourCost(t *testing.T) {
 
 // P3-20：客单价四舍五入（不是截断），amount_cents = 0 的赠送单不计入 Orders。
 func TestPOSAverageRoundingAndZeroPayments(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	cst := platform.ReportZone
 	start := time.Date(2026, 7, 1, 7, 0, 0, 0, cst)
 	end := start.AddDate(0, 0, 1)
@@ -240,7 +241,7 @@ func TestReportDatesRejectsPre2000(t *testing.T) {
 
 // P3-21：1991 年中国夏令时（UTC+9）期间，营业日边界必须仍按固定 UTC+8 与 Go 的 platform.ReportZone 一致。
 func TestSalesBusinessDayFixedUTC8BeforeDSTAbolished(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	keg := seedBeerKeg(t, pool, "测试酒厂", "老酒", "IPA - Hazy", "IPA", 6.0, 10000)
 
 	at := time.Date(1991, 7, 1, 6, 30, 0, 0, platform.ReportZone) // 北京 06:30，属 06-30 营业日
@@ -264,7 +265,7 @@ func TestSalesBusinessDayFixedUTC8BeforeDSTAbolished(t *testing.T) {
 
 // P3-21：跨年边界 2027-01-01 06:59 属 2026-12-31 营业日，07:00 起才归 2027-01-01。
 func TestSalesBusinessDayCrossYearBoundary(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	keg := seedBeerKeg(t, pool, "测试酒厂", "跨年酒", "IPA - Hazy", "IPA", 6.0, 10000)
 
 	before := time.Date(2027, 1, 1, 6, 59, 0, 0, platform.ReportZone)
@@ -303,7 +304,7 @@ func beginTestTx(t *testing.T, pool *pgxpool.Pool) pgx.Tx {
 
 // P3-19/20：真实走 pos.PayItemsWithGateway 只结一部分商品时，销售营收与 POS 实收必须一致。
 func TestPartialCheckoutReconcilesSalesAndPOS(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	keg := seedKeg(t, pool, 4500)
@@ -352,7 +353,7 @@ func TestPartialCheckoutReconcilesSalesAndPOS(t *testing.T) {
 
 // P3-14：大额订单（单价 × 数量超过 int32）在列表和详情里都不能溢出。
 func TestRecordOrdersInt64LargeAmounts(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	orderID := newPOSOrder(t, pool, "bar-1")
@@ -385,7 +386,7 @@ func TestRecordOrdersInt64LargeAmounts(t *testing.T) {
 
 // P3-23：客户端断开（context.Canceled）不写日志也不回 500，页面静默放弃。
 func TestHandlersSilentOnContextCanceled(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc := NewService(pool, ui.MustRenderer(web.TemplatesFS, nil, func() string { return "PourOps" }),
 		settings.NewSettingsStore(nil, "PourOps"))
 
@@ -428,7 +429,7 @@ func TestCupSizeDominantLabelUnknownOnly(t *testing.T) {
 
 // P3-19：同一天同一分类的两款酒，成本必须先按 (day, cat) 合计再舍入，才能与 SalesInsights 对齐。
 func TestAudienceCostRoundsPerDayCategory(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	a := seedBeerKeg(t, pool, "测试酒厂", "IPA甲", "IPA - Hazy", "IPA", 6.0, 10000)
 	b := seedBeerKeg(t, pool, "测试酒厂", "IPA乙", "IPA - Hazy", "IPA", 6.0, 10000)
 
@@ -456,7 +457,7 @@ func TestAudienceCostRoundsPerDayCategory(t *testing.T) {
 }
 
 func TestRecordsIgnoreOverflowPageQuery(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc := NewService(pool, ui.MustRenderer(web.TemplatesFS, nil, func() string { return "PourOps" }),
 		settings.NewSettingsStore(nil, "PourOps"))
 
@@ -477,7 +478,7 @@ func TestRecordsIgnoreOverflowPageQuery(t *testing.T) {
 }
 
 func TestDashboardFlashErrDoesNotHideSalesAndInvalidPeriodReturns400(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc := NewService(pool, ui.MustRenderer(web.TemplatesFS, nil, func() string { return "PourOps" }),
 		settings.NewSettingsStore(nil, "PourOps"))
 
@@ -513,7 +514,7 @@ func TestDashboardFlashErrDoesNotHideSalesAndInvalidPeriodReturns400(t *testing.
 }
 
 func TestSalesEmptyBreweryTopAndPreGroupedRetailQty(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	kegID := seedBeerKeg(t, pool, "", "无厂牌裸酒", "Lager", "拉格", 4.5, 80000)
 	at := time.Date(2026, 6, 4, 21, 0, 0, 0, platform.ReportZone)

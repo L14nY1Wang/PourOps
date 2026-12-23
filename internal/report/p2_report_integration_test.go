@@ -14,13 +14,14 @@ import (
 	"pourops/internal/platform"
 	"pourops/internal/pos"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
 )
 
 func TestReportP2ErrorSanitizationAndTimezoneUTC8(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	t.Setenv("TZ", "UTC")
 
 	ctx := platform.WithActor(context.Background(), "tester")
@@ -91,7 +92,7 @@ func TestReportP2ErrorSanitizationAndTimezoneUTC8(t *testing.T) {
 }
 
 func TestReportRecordsKeysetPaginationBeyondPage1000(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	// 插入 55 条订单与流水验证 keyset 翻页不依赖 OFFSET 且完整覆盖第二页
@@ -136,7 +137,7 @@ func TestReportRecordsKeysetPaginationBeyondPage1000(t *testing.T) {
 }
 
 func TestReportP2CostSnapshotFinishedWasteAndUncostedRevenue(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	ts := func(day, hour int) time.Time {
 		return time.Date(2026, 6, day, hour, 0, 0, 0, platform.ReportZone)

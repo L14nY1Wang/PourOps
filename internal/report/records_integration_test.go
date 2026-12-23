@@ -8,6 +8,7 @@ import (
 
 	"pourops/internal/platform"
 	"pourops/internal/pos"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -60,7 +61,7 @@ func unpaidIDs(t *testing.T, pool *pgxpool.Pool, orderID int64) []int64 {
 // TestRecordOrdersAggregateSplitAndSnapshot 验证拆单后列表金额不因 join 翻倍、
 // 每笔结账只归属自己结掉的行，并保留下单时的名称/杯型/单价快照。
 func TestRecordOrdersAggregateSplitAndSnapshot(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "店长阿明")
 	keg := seedKeg(t, pool, 4500)
 	retailID := seedRetail(t, pool, 3000, 800, 3)
@@ -171,7 +172,7 @@ func TestRecordOrdersAggregateSplitAndSnapshot(t *testing.T) {
 }
 
 func TestRecordZeroPaymentAndUnlinkedHistoricalRow(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	order, err := pos.EnsureOrder(ctx, pool, "table-3")
 	if err != nil {
@@ -242,7 +243,7 @@ func TestRecordZeroPaymentAndUnlinkedHistoricalRow(t *testing.T) {
 }
 
 func TestListRecordOrdersCursorStaticStatusFilters(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	openOrder, err := pos.EnsureOrder(ctx, pool, "bar-1")

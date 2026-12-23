@@ -9,12 +9,13 @@ import (
 	"testing"
 
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 // 每个迁移的 DDL 与记录同事务：失败回滚，重启后能重跑，重复启动幂等。
 func TestMigrateRollbackAndIdempotent(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	if err := platform.Migrate(ctx, pool, migrations.FS); err != nil {
 		t.Fatalf("重复迁移应该幂等: %v", err)
@@ -50,7 +51,7 @@ func TestMigrateRollbackAndIdempotent(t *testing.T) {
 	if _, err := conn.Exec(ctx, `drop table if exists rollback_probe`); err != nil {
 		t.Fatalf("清理探针表: %v", err)
 	}
-	if err := platform.MigrateOneForTest(ctx, conn, name, "create table rollback_probe (id int); select 1/0;"); err == nil {
+	if err := testutil.MigrateOneForTest(ctx, conn, name, "create table rollback_probe (id int); select 1/0;"); err == nil {
 		t.Fatal("坏迁移应该报错")
 	}
 	var exists bool
@@ -68,7 +69,7 @@ func TestMigrateRollbackAndIdempotent(t *testing.T) {
 		t.Fatal("失败的迁移不该记进 schema_migrations")
 	}
 
-	if err := platform.MigrateOneForTest(ctx, conn, name, "create table rollback_probe (id int);"); err != nil {
+	if err := testutil.MigrateOneForTest(ctx, conn, name, "create table rollback_probe (id int);"); err != nil {
 		t.Fatalf("修好的迁移应能执行: %v", err)
 	}
 	if err := conn.QueryRow(ctx, `select to_regclass('rollback_probe') is not null`).Scan(&exists); err != nil || !exists {

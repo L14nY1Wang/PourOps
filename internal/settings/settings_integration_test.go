@@ -11,11 +11,12 @@ import (
 	"pourops/internal/event"
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func TestSettingsStorePersistenceAndValidation(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	store := settings.NewSettingsStore(pool, "PourOps")
@@ -149,7 +150,7 @@ func TestSettingsStorePersistenceAndValidation(t *testing.T) {
 }
 
 func TestSettingsAuditLogAndSpotsShrinkRules(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 	store := settings.NewSettingsStore(pool, "PourOps")
 	if err := store.Refresh(ctx); err != nil {

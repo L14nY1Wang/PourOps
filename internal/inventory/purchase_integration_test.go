@@ -20,6 +20,7 @@ import (
 	"pourops/internal/catalog"
 	"pourops/internal/event"
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -33,7 +34,7 @@ func purchasePostForm(handler http.HandlerFunc, form url.Values) *httptest.Respo
 
 // 进货表单按真实模板的字段发 kegs=2：酒款和桶必须一起落库，容量与进价照填，并发布事件。
 func TestPurchaseBeerHandlerCommitsKegs(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, bus := newTestService(t, pool)
 
 	var mu sync.Mutex
@@ -78,7 +79,7 @@ func TestPurchaseBeerHandlerCommitsKegs(t *testing.T) {
 
 // 进货表单的非法值必须在写库前拒绝：不留空酒款，也不留下错的桶。
 func TestPurchaseBeerRejectsBadInput(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, _ := newTestService(t, pool)
 
 	base := url.Values{"name": {"校验测试"}, "kegs": {"1"}, "capacity_ml": {"20000"}, "cost": {"1200"}}
@@ -134,7 +135,7 @@ func TestPurchaseBeerRejectsBadInput(t *testing.T) {
 // 第二步失败（容量超出 Postgres int4）必须把第一步插入的酒款一起回滚，
 // 这样用户重试时不会多出一款没有库存的空酒。
 func TestPurchaseBeerTxRollsBackOnKegFailure(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	if _, err := PurchaseBeerTx(ctx, pool, catalog.Beer{Name: "回滚测试"}, 1, 1<<31, 0); err == nil {
 		t.Fatal("容量超出 int4 应失败")
@@ -153,7 +154,7 @@ func TestPurchaseBeerTxRollsBackOnKegFailure(t *testing.T) {
 
 // 保存失败重绘表单时必须带回原 ID，否则再点保存会新增一款。
 func TestSaveBeerFailureKeepsID(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, _ := newTestService(t, pool)
 
 	w := purchasePostForm(svc.SaveBeer, url.Values{"id": {"4242"}, "name": {""}})
@@ -167,7 +168,7 @@ func TestSaveBeerFailureKeepsID(t *testing.T) {
 
 // 补货已有酒款（同名+同厂牌）时复用 beers 行，保留号位/上屏/排序/售卖标签并累加库存桶。
 func TestPurchaseBeerTxReusesExistingBeer(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	oldID, err := catalog.SaveBeer(ctx, pool, catalog.Beer{
@@ -242,7 +243,7 @@ func TestPurchaseBeerTxReusesExistingBeer(t *testing.T) {
 
 // 编辑酒款严格校验与 DB 内部错误脱敏。
 func TestSaveBeerStrictValidationAndErrorSanitization(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, _ := newTestService(t, pool)
 
 	for _, tc := range []struct {
@@ -296,7 +297,7 @@ func TestSaveBeerStrictValidationAndErrorSanitization(t *testing.T) {
 }
 
 func TestDynamicCategoriesPurchaseEditAndDeleteFallback(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, cfg, _ := newTestService(t, pool)
 	ctx := context.Background()
 	if err := cfg.Refresh(ctx); err != nil {
@@ -377,7 +378,7 @@ func countRegularFiles(t *testing.T, dir string) []string {
 }
 
 func TestPosterUploadRemoteFetchReplaceAndCleanupKeepsOnlyLatest(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	svc, _, _ := newTestService(t, pool)
 	ctx := context.Background()
 

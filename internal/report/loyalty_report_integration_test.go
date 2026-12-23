@@ -8,12 +8,13 @@ import (
 	"pourops/internal/loyalty"
 	"pourops/internal/platform"
 	"pourops/internal/pos"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 )
 
 func TestLoyaltyReportReconciliationAndOrderRecords(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	keg := seedKeg(t, pool, 5800)
@@ -147,7 +148,7 @@ func TestLoyaltyReportReconciliationAndOrderRecords(t *testing.T) {
 }
 
 func TestFreeFlowReportReconciliation(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	var beerID, kegID int64
@@ -307,7 +308,7 @@ func TestFreeFlowReportReconciliation(t *testing.T) {
 }
 
 func TestLoyaltyInsightsBalancePassBuyAndAdjust(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	retailID := seedRetail(t, pool, 3000, 1000, 10)

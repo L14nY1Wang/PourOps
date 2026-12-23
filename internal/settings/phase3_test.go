@@ -7,12 +7,12 @@ import (
 	"testing"
 
 	"pourops/internal/event"
-	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func TestSaveModulesPreserveCategoriesAndWebhookFields(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	store := NewSettingsStore(pool, "PourOps")
 	if err := store.Refresh(ctx); err != nil {
@@ -74,7 +74,7 @@ func TestSaveModulesPreserveCategoriesAndWebhookFields(t *testing.T) {
 }
 
 func TestSaveGeneralConcurrentWithCategories(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	store := NewSettingsStore(pool, "PourOps")
 	if err := store.Refresh(ctx); err != nil {

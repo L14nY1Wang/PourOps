@@ -17,6 +17,7 @@ import (
 	"pourops/internal/loyalty"
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 )
@@ -55,7 +56,7 @@ func (p *ctxCapturingPrinter) Print(ctx context.Context, r Receipt) error {
 }
 
 func TestWave3StaffPayCrossMemberRejected(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	staffCtx := platform.WithActorRole(platform.WithActor(context.Background(), "staff1"), ui.RoleStaff)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
@@ -154,7 +155,7 @@ func TestWave3StaffPayCrossMemberRejected(t *testing.T) {
 }
 
 func TestWave3ExternalZeroSkipsGatewayPromoKindAndRetailPaymentLink(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	var beerID, kegID int64
@@ -300,7 +301,7 @@ func TestWave3ExternalZeroSkipsGatewayPromoKindAndRetailPaymentLink(t *testing.T
 }
 
 func TestWave3OncePerOrderSplitBillEnforcement(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	keg := seedKeg(t, pool, 4000)
@@ -370,7 +371,7 @@ func TestWave3OncePerOrderSplitBillEnforcement(t *testing.T) {
 }
 
 func TestWave3VoidPaymentFullChainAndHTTP(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	// 1. 准备两桶酒（桶1 结账后结桶以验证 void_adjust 成本守恒，桶2 保持在售）与零售商品（售罄验证回补）
@@ -586,7 +587,7 @@ func TestWave3VoidPaymentFullChainAndHTTP(t *testing.T) {
 }
 
 func TestWave3QuickSetupMemberIdempotentReplay(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	plans, err := loyalty.ListPassPlans(mgrCtx, pool, true)
@@ -671,7 +672,7 @@ func TestWave3QuickSetupMemberIdempotentReplay(t *testing.T) {
 }
 
 func TestWave3ShrinkFixedSpotsCheckTx(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	store := settings.NewSettingsStore(pool, "PourOps")
@@ -746,7 +747,7 @@ func TestWave3ShrinkFixedSpotsCheckTx(t *testing.T) {
 }
 
 func TestWave3StaffAntiOracleRateLimitAndBindAudit(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	staffCtx := platform.WithActorRole(platform.WithActor(context.Background(), "staff_rl"), ui.RoleStaff)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
@@ -830,7 +831,7 @@ func TestWave3StaffAntiOracleRateLimitAndBindAudit(t *testing.T) {
 }
 
 func TestWave3ListPosBeersNumericSortFilterAndNoStackExpiredFreeFlow(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	insertBeer := func(no, name string, onScreen, archived bool) int64 {

@@ -16,6 +16,7 @@ import (
 	"pourops/internal/event"
 	"pourops/internal/inventory"
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -74,7 +75,7 @@ func unpaidIDs(t *testing.T, pool *pgxpool.Pool, orderID int64) []int64 {
 
 // TestPayOrderAtomicAndIdempotent 一次结账要么全成、要么全不成；重复提交不会再卖一遍。
 func TestPayOrderAtomicAndIdempotent(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	keg := seedKeg(t, pool, 4500)
 	item := seedRetail(t, pool, 3000, 800, 2)
@@ -149,7 +150,7 @@ func TestPayOrderAtomicAndIdempotent(t *testing.T) {
 
 // TestPayOrderRollsBackOnShortStock 中途库存不够，整单回滚，酒也不能算卖掉。
 func TestPayOrderRollsBackOnShortStock(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	keg := seedKeg(t, pool, 4500)
 	item := seedRetail(t, pool, 3000, 1000, 1)
@@ -195,7 +196,7 @@ func TestPayOrderRollsBackOnShortStock(t *testing.T) {
 
 // TestConcurrentOrdersCompeteForLastRetail 两张单抢最后一件零售：只有一单能成，输的那单连酒水一起回滚。
 func TestConcurrentOrdersCompeteForLastRetail(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	keg := seedKeg(t, pool, 4500)
 	item := seedRetail(t, pool, 3000, 1000, 1)
@@ -249,7 +250,7 @@ func TestConcurrentOrdersCompeteForLastRetail(t *testing.T) {
 
 // TestPayOrderIgnoresForeignItems 别的单的行 id 混进勾选，不能被结掉。
 func TestPayOrderIgnoresForeignItems(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	kegA := seedKeg(t, pool, 4500)
 	kegB := seedKeg(t, pool, 4500)
@@ -296,7 +297,7 @@ func TestPayOrderIgnoresForeignItems(t *testing.T) {
 
 // TestOrderLinesSeparateCupSizes 同价不同杯型不合并；more/less 只能改本单未结行。
 func TestOrderLinesSeparateCupSizes(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	keg := seedKeg(t, pool, 4500)
 	order, err := EnsureOrder(ctx, pool, "bar-1")
@@ -370,7 +371,7 @@ func TestOrderLinesSeparateCupSizes(t *testing.T) {
 
 // TestPaySameOrderConcurrently 同一个单被连点，只能有一笔支付。
 func TestPaySameOrderConcurrently(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	keg := seedKeg(t, pool, 4500)
 	order, err := EnsureOrder(ctx, pool, "bar-3")
@@ -413,7 +414,7 @@ func TestPaySameOrderConcurrently(t *testing.T) {
 
 // TestAddItemConcurrentlyKeepsOneLine 连点加购不能丢更新，也不能多出行。
 func TestAddItemConcurrentlyKeepsOneLine(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	keg := seedKeg(t, pool, 4500)
 	order, err := EnsureOrder(ctx, pool, "table-1")
@@ -446,7 +447,7 @@ func TestAddItemConcurrentlyKeepsOneLine(t *testing.T) {
 
 // TestEnsureOrderConcurrentSameSpot 同一台位并发点开只开一张单；假台位一律拒绝。
 func TestEnsureOrderConcurrentSameSpot(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	const n = 6
 	ids := make([]int64, n)
@@ -480,7 +481,7 @@ func TestEnsureOrderConcurrentSameSpot(t *testing.T) {
 
 // TestRetailStockIntegrity 零售：并发撤销只退一次；下架商品卖完还是下架；超扣直接拒绝。
 func TestRetailStockIntegrity(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	item := seedRetail(t, pool, 3000, 1200, 5)
 
@@ -537,7 +538,7 @@ func TestRetailStockIntegrity(t *testing.T) {
 
 // TestPosAddItemRejectsDelistedBeer 下架（不在电视酒单）的酒，即使桶还开着也不能加点。
 func TestPosAddItemRejectsDelistedBeer(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	svc := NewService(pool, nil, nil, nil, nil)
 	keg := seedKeg(t, pool, 4500)
@@ -602,7 +603,7 @@ func (p *stubPrinter) Print(_ context.Context, r Receipt) error {
 
 // TestPaymentGatewayAndPrinterExtensionPoints 验证收款网关失败回滚、打印非阻塞以及 EventOrderPaid/EventRetailLowStock 事件发布。
 func TestPaymentGatewayAndPrinterExtensionPoints(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "bar1")
 	keg := seedKeg(t, pool, 4500)
 	item := seedRetail(t, pool, 3000, 1000, 4)

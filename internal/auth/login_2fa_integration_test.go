@@ -14,7 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 )
@@ -105,7 +105,7 @@ func login2FACode(t *testing.T, secret string) string {
 }
 
 func TestTwoFactorLoginHoldsSessionUntilSecondStep(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	u, secret := login2FAEnable(t, pool, "boss", "boss-pass-1", RoleBoss)
 	s := login2FAServer(pool)
 	ctx := context.Background()
@@ -197,7 +197,7 @@ func login2FACurrentUser(s *Service, c *http.Cookie) *User {
 }
 
 func TestSecondFactorChallengeDiesWithAuthVersion(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	u, secret := login2FAEnable(t, pool, "boss", "boss-pass-2", RoleBoss)
 	s := login2FAServer(pool)
 	ctx := context.Background()
@@ -231,7 +231,7 @@ func TestSecondFactorChallengeDiesWithAuthVersion(t *testing.T) {
 }
 
 func TestChallengeAndSessionSignaturesAreSeparated(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	u, _ := login2FAEnable(t, pool, "boss", "boss-pass-3", RoleBoss)
 	s := login2FAServer(pool)
 
@@ -255,7 +255,7 @@ func TestChallengeAndSessionSignaturesAreSeparated(t *testing.T) {
 }
 
 func TestPasswordOnlyLoginKeepsRoleLanding(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	s := login2FAServer(pool)
 	ctx := context.Background()
 	if _, err := SaveUser(ctx, pool, User{Username: "clerk", Role: RoleStaff, Active: true}, "clerk-pass-1"); err != nil {

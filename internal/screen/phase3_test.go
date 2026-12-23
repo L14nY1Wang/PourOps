@@ -12,8 +12,8 @@ import (
 
 	"pourops/internal/catalog"
 	"pourops/internal/event"
-	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
@@ -79,7 +79,7 @@ func TestScreenEventsMaxClientsCap(t *testing.T) {
 }
 
 func TestScreenPlaylistZeroPriceAndSanitized500(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	cfg := settings.NewSettingsStore(pool, "PourOps")
 	if err := cfg.Refresh(ctx); err != nil {

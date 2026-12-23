@@ -14,11 +14,12 @@ import (
 	"unicode/utf8"
 
 	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func TestMigrateExactCountAndChecksumVerification(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	entries, err := fs.ReadDir(migrations.FS, ".")
 	if err != nil {
 		t.Fatalf("ReadDir migrations: %v", err)
@@ -51,7 +52,7 @@ func TestMigrateExactCountAndChecksumVerification(t *testing.T) {
 		t.Fatalf("Acquire: %v", err)
 	}
 	defer conn.Release()
-	if err := platform.MigrateOneForTest(context.Background(), conn, wantName, "-- tampered sql"); err == nil {
+	if err := testutil.MigrateOneForTest(context.Background(), conn, wantName, "-- tampered sql"); err == nil {
 		t.Fatalf("expected checksum mismatch error for tampered migration %s", wantName)
 	}
 }

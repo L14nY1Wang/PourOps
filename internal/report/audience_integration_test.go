@@ -13,6 +13,7 @@ import (
 
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
@@ -158,7 +159,7 @@ func TestAssignDistinctSegmentColorsAvoidsCollisions(t *testing.T) {
 }
 
 func TestLoadAudienceInsightsAndAnalyticsHTTP(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	cfg := settings.NewSettingsStore(pool, "PourOps")
 	if err := cfg.Refresh(ctx); err != nil {
@@ -304,7 +305,7 @@ func TestLoadAudienceInsightsAndAnalyticsHTTP(t *testing.T) {
 }
 
 func TestSpotPreferenceUsesTopCategoryCupsInSummary(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ipaKeg := seedBeerKeg(t, pool, "甲厂", "美式IPA", "IPA", "IPA", 6.5, 100000)
 	lagerKeg := seedBeerKeg(t, pool, "乙厂", "清冽拉格", "Lager", "拉格", 4.8, 80000)
 	ctx := context.Background()
@@ -336,7 +337,7 @@ func TestSpotPreferenceUsesTopCategoryCupsInSummary(t *testing.T) {
 }
 
 func TestSpotPreferenceIncludesTempSpots(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ciderKeg := seedBeerKeg(t, pool, "果园厂", "鲜榨西打", "Cider", "西打", 4.5, 60000)
 	ipaKeg := seedBeerKeg(t, pool, "山谷厂", "云雾IPA", "Hazy IPA", "IPA", 6.8, 90000)
 	ctx := context.Background()

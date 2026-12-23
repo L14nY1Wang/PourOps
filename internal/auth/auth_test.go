@@ -11,12 +11,12 @@ import (
 	"strings"
 	"testing"
 
-	"pourops/internal/platform"
+	"pourops/internal/testutil"
 	"pourops/migrations"
 )
 
 func TestSeedBossNeedsExplicitPassword(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `delete from users`); err != nil {
 		t.Fatalf("清空账号失败: %v", err)
@@ -78,7 +78,7 @@ func TestSeedBossNeedsExplicitPassword(t *testing.T) {
 }
 
 func TestSaveUserConflictKeepsPassword(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 	if _, err := pool.Exec(ctx, `delete from users`); err != nil {
 		t.Fatalf("清空账号失败: %v", err)

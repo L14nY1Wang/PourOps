@@ -15,13 +15,14 @@ import (
 	"pourops/internal/loyalty"
 	"pourops/internal/platform"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
 )
 
 func TestPosLoyaltyDiscountsPermissionsAndReconciliation(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	staffCtx := platform.WithActorRole(platform.WithActor(context.Background(), "staff1"), ui.RoleStaff)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
@@ -120,7 +121,7 @@ func TestPosLoyaltyDiscountsPermissionsAndReconciliation(t *testing.T) {
 }
 
 func TestConcurrentBalanceAndPassDailyQuota(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), ui.RoleBoss)
 
 	keg := seedKeg(t, pool, 4000)
@@ -232,7 +233,7 @@ func TestConcurrentBalanceAndPassDailyQuota(t *testing.T) {
 }
 
 func TestLoyaltyCheckoutRollbackOnGatewayFailure(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), ui.RoleBoss)
 
 	keg := seedKeg(t, pool, 4000)
@@ -275,7 +276,7 @@ func TestLoyaltyCheckoutRollbackOnGatewayFailure(t *testing.T) {
 }
 
 func TestPosFreeFlowUpfrontPourAndEndLifecycle(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	staffCtx := platform.WithActorRole(platform.WithActor(context.Background(), "staff1"), ui.RoleStaff)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
@@ -485,7 +486,7 @@ func TestPosFreeFlowUpfrontPourAndEndLifecycle(t *testing.T) {
 }
 
 func TestFreeFlowBusinessDayExpiry07CutoffAndConcurrency(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	var beerID, kegID int64
@@ -567,7 +568,7 @@ func TestFreeFlowBusinessDayExpiry07CutoffAndConcurrency(t *testing.T) {
 }
 
 func TestReviewRegressionStalePassFullBalanceMaskingAndCaps(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	staffCtx := platform.WithActorRole(platform.WithActor(context.Background(), "staff1"), ui.RoleStaff)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
@@ -722,7 +723,7 @@ func TestReviewRegressionStalePassFullBalanceMaskingAndCaps(t *testing.T) {
 }
 
 func TestExpiredFreeFlowOrderAutoClosesOnReopenAndRemoveTempSpot(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	var beerID, kegID int64
@@ -875,7 +876,7 @@ func TestExpiredFreeFlowOrderAutoClosesOnReopenAndRemoveTempSpot(t *testing.T) {
 }
 
 func TestPosMemberQuickCreateAtomicityAndEvents(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	renderer := ui.MustRenderer(web.TemplatesFS, nil, func() string { return "PourOps" })
@@ -1032,7 +1033,7 @@ func TestPosMemberQuickCreateAtomicityAndEvents(t *testing.T) {
 }
 
 func TestMixedPaymentExpectedExternalCentsGuard(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	keg := seedKeg(t, pool, 5000)
@@ -1120,7 +1121,7 @@ func TestMixedPaymentExpectedExternalCentsGuard(t *testing.T) {
 }
 
 func TestPayMethodValidationAndZeroAmountAutoMethod(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	var beerID, kegID int64
@@ -1254,7 +1255,7 @@ func TestPayMethodValidationAndZeroAmountAutoMethod(t *testing.T) {
 }
 
 func TestPosPreviewPayStaffRBACAntiEnumeration(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	staffCtx := platform.WithActorRole(platform.WithActor(context.Background(), "staff1"), ui.RoleStaff)
 	mgrCtx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
@@ -1317,7 +1318,7 @@ func TestPosPreviewPayStaffRBACAntiEnumeration(t *testing.T) {
 }
 
 func TestStartOrderFreeFlowReplayConsistencyAndKeyIsolation(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
 
 	var beerID, kegID int64

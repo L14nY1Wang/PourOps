@@ -13,6 +13,7 @@ import (
 	"pourops/internal/platform"
 	"pourops/internal/pos"
 	"pourops/internal/settings"
+	"pourops/internal/testutil"
 	"pourops/internal/ui"
 	"pourops/migrations"
 	"pourops/web"
@@ -25,7 +26,7 @@ import (
 //   - 储值本金/赠金拆分、营销折让扣减净营收、当前本金与赠金负债快照；
 //   - 退款与作废记录在全部报表模块中一致剔除。
 func TestCampaignInsightsPassPlansFreeFlowsDiscountsStoredValue(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), ui.RoleBoss)
 
 	// 准备两款有明确成本的在售精酿（10000ml / 10000分 -> 1 分/ml；10000ml / 20000分 -> 2 分/ml）与一款零售品
@@ -456,7 +457,7 @@ func TestCampaignInsightsPassPlansFreeFlowsDiscountsStoredValue(t *testing.T) {
 
 // TestFrozenKegCostAdjustmentsOverpourCreditAndManualAdjust 验证冻结结桶损耗分录（正数 finish_waste / manual_adjust / void_adjust 与负数 overpour_credit）。
 func TestFrozenKegCostAdjustmentsOverpourCreditAndManualAdjust(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 	ts := func(day, hour int) time.Time {
 		return time.Date(2026, 8, day, hour, 0, 0, 0, platform.ReportZone)
@@ -515,7 +516,7 @@ func TestFrozenKegCostAdjustmentsOverpourCreditAndManualAdjust(t *testing.T) {
 
 // TestOverviewStockValueActiveKegAndPausedRetail 验证 Overview.StockValue 计入未开桶、在售桶剩余未摊销成本与未归档有库存零售品（含 active=false）。
 func TestOverviewStockValueActiveKegAndPausedRetail(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 
 	var beerID, kegID int64
@@ -575,7 +576,7 @@ func TestOverviewStockValueActiveKegAndPausedRetail(t *testing.T) {
 
 // TestPOSInsightsMethodBreakdownMixedPaymentAndRefundExclusion 验证 POS 外部渠道拆分防混合支付串账、退款剔除及 Dashboard 合并扫描一致性。
 func TestPOSInsightsMethodBreakdownMixedPaymentAndRefundExclusion(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActor(context.Background(), "boss")
 	cst := platform.ReportZone
 	start := time.Date(2026, 9, 1, 7, 0, 0, 0, cst)
@@ -639,7 +640,7 @@ func TestPOSInsightsMethodBreakdownMixedPaymentAndRefundExclusion(t *testing.T) 
 
 // TestListLedgerEventsCursorFourStaticBranches 验证 4 组静态 SQL 分支、跨 Generic Plan 阈值重复调用以及新操作类型标签。
 func TestListLedgerEventsCursorFourStaticBranches(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := context.Background()
 
 	// 先静态断言 4 组分支 SQL 均不含 ($1 = '' OR ...) 动态空判，防止 pgx Generic Plan 击穿索引
@@ -716,7 +717,7 @@ func TestListLedgerEventsCursorFourStaticBranches(t *testing.T) {
 //  1. 储值消费退款后，StoredValue、SalesInsights.BonusDiscountCents 与 LoyaltyInsights.BalanceAdjustCents 全部净归零不串账；
 //  2. retail_sales.payment_id 已关联时，Discounts.CostCents 读取冻结零售成本快照，不受事后修改 retail_items.cost_cents 影响。
 func TestCampaignRefundedBalanceAndRetailSnapshotCost(t *testing.T) {
-	pool := platform.NewTestPool(t, migrations.FS)
+	pool := testutil.NewTestPool(t, migrations.FS)
 	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "boss"), ui.RoleBoss)
 
 	retailID := seedRetail(t, pool, 4000, 1500, 10)
