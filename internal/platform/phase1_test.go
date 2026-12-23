@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"pourops/internal/platform"
 	"pourops/migrations"
@@ -32,8 +33,8 @@ func TestMigrateExactCountAndChecksumVerification(t *testing.T) {
 			wantCount++
 		}
 	}
-	if wantCount != 17 || wantName == "" {
-		t.Fatalf("expected 17 sql migrations, got %d", wantCount)
+	if wantCount != 18 || wantName == "" {
+		t.Fatalf("expected 18 sql migrations, got %d", wantCount)
 	}
 
 	var gotCount int
@@ -65,11 +66,110 @@ func TestMaskPhoneEscapeLikeAndEventSubject(t *testing.T) {
 	if got := platform.MaskPhone("123"); got != "****" {
 		t.Fatalf("MaskPhone(123) = %q, want ****", got)
 	}
+	if got := platform.MaskPhone("１３８００１３８０００"); !utf8.ValidString(got) || got != "１３８****８０００" {
+		t.Fatalf("MaskPhone(fullwidth) = %q, valid=%v", got, utf8.ValidString(got))
+	}
+	if got := platform.MaskPhone("张一二三四"); !utf8.ValidString(got) || got != "张一**三四" {
+		t.Fatalf("MaskPhone(5 CJK runes) = %q, valid=%v", got, utf8.ValidString(got))
+	}
 	if got := platform.EscapeLike(`a%b_c\d`); got != `a\%b\_c\\d` {
 		t.Fatalf("EscapeLike = %q", got)
 	}
 	if got := platform.MemberEventSubject(" 张三 "); got != "会员 · 张三" {
 		t.Fatalf("MemberEventSubject = %q", got)
+	}
+	for _, kind := range []string{
+		platform.OpPaymentRefund,
+		platform.OpKegAdjust,
+		platform.OpSettingsUpdate,
+		platform.OpMemberUpdate,
+		platform.OpDiscountRule,
+		platform.OpPassPlan,
+		platform.OpTierUpdate,
+		platform.OpOrderBindMember,
+		platform.OpAuthSecurity,
+	} {
+		if label := platform.OpKindLabel(kind); label == "" || label == kind {
+			t.Fatalf("OpKindLabel(%q) = %q, want Chinese label", kind, label)
+		}
+	}
+}
+
+func TestSecurityHeadersAndCrossOriginTightening(t *testing.T) {
+	secHandler := platform.SecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/custom" {
+			w.Header().Set("Referrer-Policy", "no-referrer")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Plain HTTP: basic headers set, no HSTS
+	recHTTP := httptest.NewRecorder()
+	secHandler.ServeHTTP(recHTTP, httptest.NewRequest(http.MethodGet, "http://bar.local/", nil))
+	if got := recHTTP.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options = %q, want DENY", got)
+	}
+	if got := recHTTP.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := recHTTP.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("Referrer-Policy = %q, want same-origin", got)
+	}
+	if got := recHTTP.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("plain HTTP must not emit HSTS, got %q", got)
+	}
+
+	// Direct TLS: emits HSTS
+	reqHTTPS := httptest.NewRequest(http.MethodGet, "https://bar.local/", nil)
+	reqHTTPS.TLS = &tls.ConnectionState{}
+	recHTTPS := httptest.NewRecorder()
+	secHandler.ServeHTTP(recHTTPS, reqHTTPS)
+	if got := recHTTPS.Header().Get("Strict-Transport-Security"); !strings.Contains(got, "max-age=31536000") {
+		t.Fatalf("HTTPS must emit HSTS, got %q", got)
+	}
+
+	// Trusted proxy HTTPS: emits HSTS
+	t.Setenv("TRUST_PROXY", "1")
+	reqProxy := httptest.NewRequest(http.MethodGet, "http://bar.local/", nil)
+	reqProxy.Header.Set("X-Forwarded-Proto", "https")
+	recProxy := httptest.NewRecorder()
+	secHandler.ServeHTTP(recProxy, reqProxy)
+	if got := recProxy.Header().Get("Strict-Transport-Security"); !strings.Contains(got, "max-age=31536000") {
+		t.Fatalf("TRUST_PROXY HTTPS must emit HSTS, got %q", got)
+	}
+	t.Setenv("TRUST_PROXY", "")
+
+	// CrossOriginProtect tightened Origin scheme & lowercase/default-port host validation
+	csrfHandler := platform.CrossOriginProtect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	cases := []struct {
+		name   string
+		target string
+		tls    bool
+		origin string
+		want   int
+	}{
+		{"跨协议 http->https 拒绝", "https://bar.local/pos/open", true, "http://bar.local", http.StatusForbidden},
+		{"跨协议 https->http 拒绝", "http://bar.local/pos/open", false, "https://bar.local", http.StatusForbidden},
+		{"非法协议 ftp 拒绝", "http://bar.local/pos/open", false, "ftp://bar.local", http.StatusForbidden},
+		{"含 userinfo Origin 拒绝", "http://bar.local/pos/open", false, "http://user@bar.local", http.StatusForbidden},
+		{"大小写与默认端口 :80 归一化放行", "http://bar.local/pos/open", false, "http://BAR.LOCAL:80", http.StatusNoContent},
+		{"HTTPS 大小写与默认端口 :443 归一化放行", "https://bar.local/pos/open", true, "https://BAR.LOCAL:443", http.StatusNoContent},
+		{"非默认端口不匹配拒绝", "http://bar.local:8080/pos/open", false, "http://bar.local:9090", http.StatusForbidden},
+		{"同源非默认端口大小写放行", "http://bar.local:8080/pos/open", false, "http://BAR.local:8080", http.StatusNoContent},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodPost, tc.target, nil)
+		if tc.tls {
+			req.TLS = &tls.ConnectionState{}
+		}
+		req.Header.Set("Origin", tc.origin)
+		rec := httptest.NewRecorder()
+		csrfHandler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: status = %d, want %d", tc.name, rec.Code, tc.want)
+		}
 	}
 }
 

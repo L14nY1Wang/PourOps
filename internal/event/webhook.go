@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -319,12 +320,12 @@ func (d *WebhookDispatcher) deliverOnce(ctx context.Context, cfg WebhookConfig, 
 
 	resp, err := d.client.Do(req)
 	if err != nil {
-		// 提取内层 UserError.Msg，避免把 net/http *url.Error 包裹的含秘钥查询参数 URL 写进错误横幅或 Cookie。
+		// 提取内层 UserError.Msg，避免把 net/http *url.Error 包裹的含秘钥查询参数 URL 写进错误横幅、Cookie 或服务端日志。
 		var ue platform.UserError
 		if errors.As(err, &ue) {
 			return ue
 		}
-		log.Printf("webhook request (%s): %v", cfg.URL, err)
+		log.Printf("webhook request (%s): %s", sanitizeWebhookURL(cfg.URL), sanitizeWebhookErr(err))
 		return platform.UserErr("无法连接到 Webhook 地址，请检查网络或目标地址")
 	}
 	defer resp.Body.Close()
@@ -349,4 +350,43 @@ func SignWebhookBodyWithTimestamp(secret, timestamp string, body []byte) string 
 	mac.Write([]byte{'.'})
 	mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// sanitizeWebhookURL 脱敏 Webhook URL，移除 userinfo、query token 与 fragment，仅保留 scheme://host/path。
+func sanitizeWebhookURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid-url>"
+	}
+	p := u.Path
+	if p == "" {
+		p = "/"
+	}
+	return u.Scheme + "://" + u.Host + p
+}
+
+// sanitizeWebhookErr 剥离 *url.Error 中可能包含查询参数密钥的原始 URL，只保留脱敏后的目标地址与底层原因。
+func sanitizeWebhookErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		op := urlErr.Op
+		target := sanitizeWebhookURL(urlErr.URL)
+		cur := urlErr.Err
+		for cur != nil {
+			var nested *url.Error
+			if errors.As(cur, &nested) {
+				cur = nested.Err
+				continue
+			}
+			break
+		}
+		if cur == nil {
+			return fmt.Sprintf("%s %s: request failed", op, target)
+		}
+		return fmt.Sprintf("%s %s: %v", op, target, cur)
+	}
+	return err.Error()
 }

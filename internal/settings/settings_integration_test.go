@@ -2,7 +2,11 @@ package settings_test
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"pourops/internal/event"
 	"pourops/internal/platform"
@@ -141,5 +145,117 @@ func TestSettingsStorePersistenceAndValidation(t *testing.T) {
 	var bar5Cnt int
 	if err := pool.QueryRow(ctx, `select count(*)::int from orders where id=$1`, emptyBar5).Scan(&bar5Cnt); err != nil || bar5Cnt != 0 {
 		t.Fatalf("empty bar-5 order should be deleted on shrink, cnt=%d err=%v", bar5Cnt, err)
+	}
+}
+
+func TestSettingsAuditLogAndSpotsShrinkRules(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := platform.WithActor(context.Background(), "boss")
+	store := settings.NewSettingsStore(pool, "PourOps")
+	if err := store.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	// 1. 全部设置写操作均写入 OpSettingsUpdate 审计日志，且 Webhook 日志不泄露密钥或 query token
+	if _, err := store.SaveGeneral(ctx, "审计酒馆", 82, 52); err != nil {
+		t.Fatalf("SaveGeneral: %v", err)
+	}
+	if _, err := store.SaveWebhook(ctx, "https://example.com/hook?token=topsecret999", "hmac-secret-xyz", false, []string{string(event.EventOrderPaid)}); err != nil {
+		t.Fatalf("SaveWebhook: %v", err)
+	}
+	if _, err := store.SaveLoyalty(ctx, settings.DefaultLoyaltyConfig()); err != nil {
+		t.Fatalf("SaveLoyalty: %v", err)
+	}
+	if _, err := store.AddBeerCategory(ctx, "科隆"); err != nil {
+		t.Fatalf("AddBeerCategory: %v", err)
+	}
+	if _, err := store.DeleteBeerCategory(ctx, "科隆"); err != nil {
+		t.Fatalf("DeleteBeerCategory: %v", err)
+	}
+	if _, err := store.ResetBeerCategories(ctx); err != nil {
+		t.Fatalf("ResetBeerCategories: %v", err)
+	}
+	if _, err := store.SaveSpots(ctx, 5, 5); err != nil {
+		t.Fatalf("SaveSpots(5,5): %v", err)
+	}
+
+	var auditCnt int
+	if err := pool.QueryRow(ctx, `select count(*)::int from operation_events where kind=$1 and actor='boss'`, platform.OpSettingsUpdate).Scan(&auditCnt); err != nil {
+		t.Fatalf("count audit events: %v", err)
+	}
+	if auditCnt != 7 {
+		t.Fatalf("expected 7 settings audit events, got %d", auditCnt)
+	}
+	var leaked int
+	if err := pool.QueryRow(ctx, `select count(*)::int from operation_events where detail like '%topsecret999%' or detail like '%hmac-secret-xyz%'`).Scan(&leaked); err != nil {
+		t.Fatalf("check webhook audit leak: %v", err)
+	}
+	if leaked != 0 {
+		t.Fatalf("operation_events leaked webhook secret or URL token: %d rows", leaked)
+	}
+
+	// 2. 活跃未过期畅饮阻断缩容；已过期且无未付项畅饮自动关单不硬删；绑会员空单阻断不硬删
+	var memberID int64
+	if err := pool.QueryRow(ctx, `insert into members (name, phone) values ('测试会员', '13900001111') returning id`).Scan(&memberID); err != nil {
+		t.Fatal(err)
+	}
+	var memberOrderID int64
+	if err := pool.QueryRow(ctx, `insert into orders (spot, member_id) values ('bar-5', $1) returning id`, memberID).Scan(&memberOrderID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveSpots(ctx, 4, 5); err == nil || !strings.Contains(err.Error(), "已绑定会员") {
+		t.Fatalf("member-bound empty order should block shrink, got err=%v", err)
+	}
+	var stillThere int
+	if err := pool.QueryRow(ctx, `select count(*)::int from orders where id=$1 and closed_at is null`, memberOrderID).Scan(&stillThere); err != nil || stillThere != 1 {
+		t.Fatalf("member-bound order must not be deleted, cnt=%d err=%v", stillThere, err)
+	}
+	if _, err := pool.Exec(ctx, `update orders set member_id=null where id=$1`, memberOrderID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 活跃畅饮阻断
+	var ffOrderID int64
+	if err := pool.QueryRow(ctx, `insert into orders (spot) values ('table-5') returning id`).Scan(&ffOrderID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := pool.Exec(ctx, `insert into order_free_flows (order_id, rule_name, unit_price_cents, headcount, total_paid_cents, status, started_at, expires_at)
+		values ($1, '精酿畅饮', 12800, 1, 12800, 'active', $2, $3)`, ffOrderID, now, now.Add(4*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveSpots(ctx, 4, 4); err == nil || !strings.Contains(err.Error(), "畅饮") {
+		t.Fatalf("active free-flow should block shrink, got err=%v", err)
+	}
+
+	// 将该畅饮置为已过期（无未付项）后缩容应自动关单且保留历史
+	if _, err := pool.Exec(ctx, `update order_free_flows set started_at=$2, expires_at=$3 where order_id=$1`, ffOrderID, now.Add(-25*time.Hour), now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveSpots(ctx, 4, 4); err != nil {
+		t.Fatalf("expired free-flow with 0 unpaid items should auto-close on shrink: %v", err)
+	}
+	var ffStatus string
+	var orderClosed bool
+	if err := pool.QueryRow(ctx, `select status from order_free_flows where order_id=$1`, ffOrderID).Scan(&ffStatus); err != nil || ffStatus != "ended" {
+		t.Fatalf("expired free-flow status = %q err=%v, want ended", ffStatus, err)
+	}
+	if err := pool.QueryRow(ctx, `select closed_at is not null from orders where id=$1`, ffOrderID).Scan(&orderClosed); err != nil || !orderClosed {
+		t.Fatalf("expired free-flow order must be closed (not deleted), closed=%v err=%v", orderClosed, err)
+	}
+
+	// 3. 注入自定义 SpotsShrinkChecker 回调时走注入实现
+	var checkerCalled bool
+	var gotBar, gotTable int
+	store.SetSpotsShrinkChecker(func(_ context.Context, _ pgx.Tx, maxBar, maxTable int) error {
+		checkerCalled = true
+		gotBar, gotTable = maxBar, maxTable
+		return platform.UserErr("自定义缩容校验拦截")
+	})
+	if _, err := store.SaveSpots(ctx, 2, 3); err == nil || !strings.Contains(err.Error(), "自定义缩容校验拦截") {
+		t.Fatalf("injected SpotsShrinkChecker should be called, got err=%v", err)
+	}
+	if !checkerCalled || gotBar != 2 || gotTable != 3 {
+		t.Fatalf("checkerCalled=%v bar=%d table=%d", checkerCalled, gotBar, gotTable)
 	}
 }

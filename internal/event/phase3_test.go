@@ -1,10 +1,12 @@
 package event
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -161,22 +163,35 @@ func TestWebhookDispatcherCircuitBreaker(t *testing.T) {
 func TestWebhookDispatcherCloseTimeoutAndTokenNoLeak(t *testing.T) {
 	cfg := staticWebhookConfig{
 		Brand:  "PourOps",
-		URL:    "https://example.com/hook?token=secret123",
+		URL:    "https://user:pass@example.com/hook?token=secret123#frag",
 		Events: []string{string(EventOrderPaid)},
 	}
 	dLeak := &WebhookDispatcher{
 		cfg: cfg,
 		client: &http.Client{Transport: rtFunc(func(*http.Request) (*http.Response, error) {
-			return nil, &url.Error{Op: "Post", URL: "https://example.com/hook?token=secret123", Err: errors.New("dial timeout")}
+			return nil, &url.Error{Op: "Post", URL: "https://user:pass@example.com/hook?token=secret123#frag", Err: errors.New("dial timeout")}
 		})},
 		retryBackoff: time.Millisecond,
 	}
+	var logBuf bytes.Buffer
+	oldOut := log.Writer()
+	log.SetOutput(&logBuf)
 	err := dLeak.deliverOnce(context.Background(), WebhookConfig{Brand: "PourOps", URL: cfg.URL, Events: cfg.Events}, Event{Type: EventOrderPaid})
+	log.SetOutput(oldOut)
 	if err == nil {
 		t.Fatal("expected deliverOnce network error")
 	}
-	if strings.Contains(err.Error(), "secret123") {
-		t.Fatalf("deliverOnce leaked URL query token in error: %v", err)
+	if strings.Contains(err.Error(), "secret123") || strings.Contains(err.Error(), "user:pass") {
+		t.Fatalf("deliverOnce leaked URL secret in error: %v", err)
+	}
+	logged := logBuf.String()
+	for _, forbidden := range []string{"secret123", "token=", "user:pass", "#frag"} {
+		if strings.Contains(logged, forbidden) {
+			t.Fatalf("webhook log leaked sensitive fragment %q: %s", forbidden, logged)
+		}
+	}
+	if !strings.Contains(logged, "https://example.com/hook") || !strings.Contains(logged, "dial timeout") {
+		t.Fatalf("webhook log missing sanitized target or reason: %s", logged)
 	}
 
 	started := make(chan struct{})

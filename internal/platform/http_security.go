@@ -226,3 +226,23 @@ func LimitRequestBody(defaultMax int64, overrides map[string]int64) func(http.Ha
 		})
 	}
 }
+
+// SecurityHeaders 统一为所有 HTTP 响应下发基础安全响应头；HTTPS 请求附加 HSTS。
+func SecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		if h.Get("X-Frame-Options") == "" {
+			h.Set("X-Frame-Options", "DENY")
+		}
+		if h.Get("X-Content-Type-Options") == "" {
+			h.Set("X-Content-Type-Options", "nosniff")
+		}
+		if h.Get("Referrer-Policy") == "" {
+			h.Set("Referrer-Policy", "same-origin")
+		}
+		if IsSecureRequest(r) && h.Get("Strict-Transport-Security") == "" {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}

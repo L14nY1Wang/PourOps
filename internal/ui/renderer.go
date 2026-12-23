@@ -1,15 +1,27 @@
 package ui
 
 import (
+	"bytes"
 	"html/template"
 	"io/fs"
 	"log"
 	"net/http"
+	"sync"
 
 	"pourops/internal/platform"
 )
 
-const AdminLayoutFile = "templates/layouts/admin.html"
+const (
+	AdminLayoutFile    = "templates/layouts/admin.html"
+	ScreenPageFile     = "screen/screen.html"
+	maxPooledRenderBuf = 256 << 10
+)
+
+var renderBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 16<<10))
+	},
+}
 
 var DefaultPageFiles = []string{
 	"admin/login.html",
@@ -121,40 +133,66 @@ func (re *Renderer) exec(w http.ResponseWriter, req *http.Request, status int, p
 		http.Error(w, "页面模板不存在", http.StatusInternalServerError)
 		return
 	}
+	isScreen := page == ScreenPageFile
+	isAuthed := false
 	if data != nil {
 		l := data.LayoutPtr()
 		if l.Brand == "" && re.brandFn != nil {
 			l.Brand = re.brandFn()
 		}
-		if len(l.Categories) == 0 {
-			if re.categoriesFn != nil {
-				l.Categories = re.categoriesFn()
-			}
+		if !isScreen {
 			if len(l.Categories) == 0 {
-				l.Categories = platform.Categories
+				if re.categoriesFn != nil {
+					l.Categories = re.categoriesFn()
+				}
+				if len(l.Categories) == 0 {
+					l.Categories = platform.Categories
+				}
+			}
+			if req != nil && w != nil {
+				fMsg, fErr := platform.PopFlash(w, req)
+				if l.Msg == "" {
+					l.Msg = fMsg
+				}
+				if l.Err == "" {
+					l.Err = fErr
+				}
+			}
+			if l.Me == nil && re.currentUser != nil && req != nil {
+				l.Me = re.currentUser(req)
+			}
+			if l.Me != nil {
+				isAuthed = true
+				if len(l.Roles) == 0 {
+					l.Roles = Roles
+				}
 			}
 		}
-		if req != nil && w != nil {
-			fMsg, fErr := platform.PopFlash(w, req)
-			if l.Msg == "" {
-				l.Msg = fMsg
-			}
-			if l.Err == "" {
-				l.Err = fErr
-			}
+	}
+
+	buf := renderBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledRenderBuf {
+			buf.Reset()
+			renderBufPool.Put(buf)
 		}
-		if l.Me == nil && re.currentUser != nil && req != nil {
-			l.Me = re.currentUser(req)
-		}
-		if l.Me != nil && len(l.Roles) == 0 {
-			l.Roles = Roles
-		}
+	}()
+
+	if err := t.ExecuteTemplate(buf, tmplName, data); err != nil {
+		log.Printf("render %s: %v", page, err)
+		http.Error(w, "页面渲染失败", http.StatusInternalServerError)
+		return
+	}
+
+	if isAuthed && w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "private, no-store")
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if status > 0 && status != http.StatusOK {
 		w.WriteHeader(status)
 	}
-	if err := t.ExecuteTemplate(w, tmplName, data); err != nil {
-		log.Printf("render %s: %v", page, err)
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		log.Printf("write rendered %s: %v", page, err)
 	}
 }

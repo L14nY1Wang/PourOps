@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -41,7 +42,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := pgxpool.New(ctx, dsn)
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		log.Fatalf("解析数据库连接配置失败: %v", err)
+	}
+	poolCfg.MaxConns = int32(max(16, runtime.NumCPU()*4))
+	poolCfg.MinConns = 2
+	poolCfg.MaxConnLifetime = 30 * time.Minute
+	poolCfg.MaxConnIdleTime = 5 * time.Minute
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		log.Fatalf("连接数据库失败: %v", err)
 	}
@@ -68,12 +77,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化酒标存储失败: %v", err)
 	}
-	bus.RegisterCloser(posterStore.Close)
+	startupCtx, startupCancel := context.WithCancel(ctx)
+	defer startupCancel()
 	var startupWG sync.WaitGroup
 	startupWG.Add(1)
 	go func() {
 		defer startupWG.Done()
-		locCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		locCtx, cancel := context.WithTimeout(startupCtx, 2*time.Minute)
 		defer cancel()
 		if n := catalog.LocalizeAllPosters(locCtx, pool, posterStore); n > 0 {
 			log.Printf("已将 %d 个远程酒标本地化保存到 %s", n, posterStore.Dir())
@@ -127,6 +137,8 @@ func main() {
 	if err := bus.Close(busCtx); err != nil {
 		log.Printf("事件总线队列排空异常: %v", err)
 	}
+	// 先取消并等待启动期的远程酒标批量本地化退出，再关闭 posterStore，避免在途写盘与 Close 倒挂。
+	startupCancel()
 	waitDone := make(chan struct{})
 	go func() {
 		startupWG.Wait()
@@ -135,5 +147,11 @@ func main() {
 	select {
 	case <-waitDone:
 	case <-time.After(3 * time.Second):
+		log.Printf("等待启动酒标本地化任务退出超时")
+	}
+	posterCtx, posterCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer posterCancel()
+	if err := posterStore.Close(posterCtx); err != nil {
+		log.Printf("酒标存储关闭异常: %v", err)
 	}
 }

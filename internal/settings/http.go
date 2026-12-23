@@ -25,12 +25,17 @@ type SettingsPage struct {
 type Service struct {
 	store          *SettingsStore
 	webhooks       *event.WebhookDispatcher
+	bus            *event.EventBus
 	renderer       *ui.Renderer
 	catalogCountFn func(context.Context) (int, error)
 }
 
 func NewService(store *SettingsStore, webhooks *event.WebhookDispatcher, renderer *ui.Renderer) *Service {
 	return &Service{store: store, webhooks: webhooks, renderer: renderer}
+}
+
+func (s *Service) SetEventBus(bus *event.EventBus) {
+	s.bus = bus
 }
 
 func (s *Service) SetCatalogCountFn(fn func(context.Context) (int, error)) {
@@ -121,6 +126,7 @@ func (s *Service) SaveGeneral(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	draft := s.store.Get()
+	prevBrand := draft.Brand
 	hasSecret := draft.WebhookSecret != ""
 	draft.Brand = strings.TrimSpace(r.FormValue("brand"))
 
@@ -129,7 +135,8 @@ func (s *Service) SaveGeneral(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.store.SaveGeneral(r.Context(), draft.Brand, draft.DefaultSellablePct, draft.DefaultMarginPct); err != nil {
+	saved, err := s.store.SaveGeneral(r.Context(), draft.Brand, draft.DefaultSellablePct, draft.DefaultMarginPct)
+	if err != nil {
 		if msg, ok := platform.UserErrorMessage(err); ok {
 			s.renderFormError(w, r, http.StatusBadRequest, draft, hasSecret, msg)
 			return
@@ -137,6 +144,9 @@ func (s *Service) SaveGeneral(w http.ResponseWriter, r *http.Request) {
 		log.Printf("save general settings: %v", err)
 		s.renderFormError(w, r, http.StatusInternalServerError, draft, hasSecret, "保存门店与核算设置失败，请稍后重试")
 		return
+	}
+	if s.bus != nil && saved.Brand != prevBrand {
+		s.bus.Publish(r.Context(), event.EventScreenChanged, saved.Brand, nil)
 	}
 
 	platform.RedirectMsg(w, r, "/admin/settings", "门店与核算设置已保存并实时生效")
@@ -230,6 +240,9 @@ func (s *Service) AddCategory(w http.ResponseWriter, r *http.Request) {
 		platform.RedirectErr(w, r, "/admin/settings", "添加分类失败，请稍后重试")
 		return
 	}
+	if s.bus != nil {
+		s.bus.Publish(r.Context(), event.EventScreenChanged, "酒款分类", nil)
+	}
 	platform.RedirectMsg(w, r, "/admin/settings", fmt.Sprintf("已添加分类「%s」", raw))
 }
 
@@ -248,6 +261,9 @@ func (s *Service) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 		platform.RedirectErr(w, r, "/admin/settings", "删除分类失败，请稍后重试")
 		return
 	}
+	if s.bus != nil {
+		s.bus.Publish(r.Context(), event.EventScreenChanged, "酒款分类", nil)
+	}
 	platform.RedirectMsg(w, r, "/admin/settings", fmt.Sprintf("已从预设列表移除分类「%s」", raw))
 }
 
@@ -256,6 +272,9 @@ func (s *Service) ResetCategories(w http.ResponseWriter, r *http.Request) {
 		log.Printf("reset beer categories: %v", err)
 		platform.RedirectErr(w, r, "/admin/settings", "恢复默认分类失败，请稍后重试")
 		return
+	}
+	if s.bus != nil {
+		s.bus.Publish(r.Context(), event.EventScreenChanged, "酒款分类", nil)
 	}
 	platform.RedirectMsg(w, r, "/admin/settings", "已恢复默认酒款分类")
 }

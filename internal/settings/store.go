@@ -3,11 +3,16 @@ package settings
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"pourops/internal/event"
@@ -155,14 +160,25 @@ func (s StoreSettings) Pricing() PricingConfig {
 	}.Normalized()
 }
 
+// SpotsShrinkChecker 在同一数据库事务内校验并清理超编的固定台位（由 pos 领域注入，避免 settings 越界直操订单表）。
+type SpotsShrinkChecker func(ctx context.Context, tx pgx.Tx, maxBar, maxTable int) error
+
 // SettingsStore 在进程内存缓存当前门店参数，并同步持久化到 Postgres store_settings 表。
 type SettingsStore struct {
-	pool         *pgxpool.Pool
-	defaultBrand string
+	pool          *pgxpool.Pool
+	defaultBrand  string
+	shrinkChecker SpotsShrinkChecker
 
 	writeMu sync.Mutex
 	mu      sync.RWMutex
 	cur     StoreSettings
+}
+
+// SetSpotsShrinkChecker 注入由 POS 领域实现的固定台位缩容校验与清理回调。
+func (s *SettingsStore) SetSpotsShrinkChecker(fn SpotsShrinkChecker) {
+	s.writeMu.Lock()
+	s.shrinkChecker = fn
+	s.writeMu.Unlock()
 }
 
 func defaultCategoriesCopy() []string {
@@ -304,8 +320,7 @@ func (s *SettingsStore) Get() StoreSettings {
 	} else {
 		cp.BeerCategories = defaultCategoriesCopy()
 	}
-	cp.Loyalty = s.cur.Loyalty.Normalized()
-	cp.Loyalty.RechargePresets = slices.Clone(cp.Loyalty.RechargePresets)
+	cp.Loyalty.RechargePresets = slices.Clone(s.cur.Loyalty.RechargePresets)
 	return cp
 }
 
@@ -343,12 +358,14 @@ func (s *SettingsStore) SaveLoyalty(ctx context.Context, cfg LoyaltyConfig) (Loy
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	if err := s.upsertPairs(ctx, map[string]string{
+	detail := fmt.Sprintf("每元 %d 积分 · 抵现汇率 %d · 最高抵扣 %d%% · %d 个充值档位",
+		norm.PointsPerYuan, norm.PointsRedeemRate, norm.PointsMaxPct, len(norm.RechargePresets))
+	if err := s.upsertPairsAudit(ctx, map[string]string{
 		"loyalty_points_per_yuan":    strconv.Itoa(norm.PointsPerYuan),
 		"loyalty_points_redeem_rate": strconv.Itoa(norm.PointsRedeemRate),
 		"loyalty_points_max_pct":     strconv.Itoa(norm.PointsMaxPct),
 		"loyalty_recharge_presets":   string(rawPresets),
-	}); err != nil {
+	}, "系统设置 · 会员积分与充值", detail); err != nil {
 		return LoyaltyConfig{}, err
 	}
 
@@ -386,7 +403,7 @@ func (s *SettingsStore) WebhookConfig() event.WebhookConfig {
 	}
 }
 
-func (s *SettingsStore) upsertPairs(ctx context.Context, pairs map[string]string) error {
+func (s *SettingsStore) upsertPairsAudit(ctx context.Context, pairs map[string]string, subject, detail string) error {
 	if s.pool == nil {
 		return nil
 	}
@@ -395,15 +412,41 @@ func (s *SettingsStore) upsertPairs(ctx context.Context, pairs map[string]string
 		return err
 	}
 	defer tx.Rollback(ctx)
-	for k, v := range pairs {
+	keys := make([]string, 0, len(pairs))
+	for k := range pairs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
 		if _, err := tx.Exec(ctx, `
 			insert into store_settings (key, value, updated_at)
 			values ($1, $2, now())
-			on conflict (key) do update set value = excluded.value, updated_at = now()`, k, v); err != nil {
+			on conflict (key) do update set value = excluded.value, updated_at = now()`, k, pairs[k]); err != nil {
+			return err
+		}
+	}
+	if detail != "" {
+		if err := platform.LogOperation(ctx, tx, platform.OpSettingsUpdate, subject, detail); err != nil {
 			return err
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+func sanitizeWebhookAuditURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "未配置"
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid-url>"
+	}
+	p := u.Path
+	if p == "" {
+		p = "/"
+	}
+	return u.Scheme + "://" + u.Host + p
 }
 
 func (s *SettingsStore) normalizeGeneral(rawBrand string, sellablePct, marginPct int) (string, int, int, error) {
@@ -459,11 +502,12 @@ func (s *SettingsStore) SaveGeneral(ctx context.Context, rawBrand string, sellab
 	if err != nil {
 		return StoreSettings{}, err
 	}
-	if err := s.upsertPairs(ctx, map[string]string{
+	detail := fmt.Sprintf("品牌 %s · 可售 %d%% · 目标毛利 %d%%", brand, sellable, margin)
+	if err := s.upsertPairsAudit(ctx, map[string]string{
 		"brand":                brand,
 		"default_sellable_pct": strconv.Itoa(sellable),
 		"default_margin_pct":   strconv.Itoa(margin),
-	}); err != nil {
+	}, "系统设置 · 门店与核算", detail); err != nil {
 		return StoreSettings{}, err
 	}
 
@@ -512,50 +556,13 @@ func (s *SettingsStore) SaveSpots(ctx context.Context, barCount, tableCount int)
 			return StoreSettings{}, err
 		}
 
-		type openSpotOrder struct {
-			id   int64
-			spot string
-		}
-		orows, err := tx.Query(ctx, `select id, spot from orders where closed_at is null and (spot like 'bar-%' or spot like 'table-%') order by id for update`)
-		if err != nil {
-			return StoreSettings{}, err
-		}
-		var opens []openSpotOrder
-		for orows.Next() {
-			var o openSpotOrder
-			if err := orows.Scan(&o.id, &o.spot); err != nil {
-				orows.Close()
+		if s.shrinkChecker != nil {
+			if err := s.shrinkChecker(ctx, tx, barCount, tableCount); err != nil {
 				return StoreSettings{}, err
 			}
-			opens = append(opens, o)
-		}
-		orows.Close()
-		if err := orows.Err(); err != nil {
-			return StoreSettings{}, err
-		}
-
-		for _, o := range opens {
-			kind, num, ok := strings.Cut(o.spot, "-")
-			n, convErr := strconv.Atoi(num)
-			if !ok || convErr != nil || n < 1 || o.spot != kind+"-"+strconv.Itoa(n) {
-				continue
-			}
-			if (kind == "bar" && n > barCount) || (kind == "table" && n > tableCount) {
-				var busy bool
-				if err := tx.QueryRow(ctx, `select exists(select 1 from order_items where order_id=$1)
-					or exists(select 1 from payments where order_id=$1)`, o.id).Scan(&busy); err != nil {
-					return StoreSettings{}, err
-				}
-				if busy {
-					label := "小桌"
-					if kind == "bar" {
-						label = "吧台"
-					}
-					return StoreSettings{}, platform.UserErrf("%s %d 还有未结账单，请先结清再调小数量", label, n)
-				}
-				if _, err := tx.Exec(ctx, `delete from orders where id=$1`, o.id); err != nil {
-					return StoreSettings{}, err
-				}
+		} else {
+			if err := defaultShrinkFixedSpotsTx(ctx, tx, barCount, tableCount); err != nil {
+				return StoreSettings{}, err
 			}
 		}
 
@@ -570,6 +577,10 @@ func (s *SettingsStore) SaveSpots(ctx context.Context, barCount, tableCount int)
 				return StoreSettings{}, err
 			}
 		}
+		if err := platform.LogOperation(ctx, tx, platform.OpSettingsUpdate, "系统设置 · 台位数量",
+			fmt.Sprintf("吧台 %d 位 · 小桌 %d 桌", barCount, tableCount)); err != nil {
+			return StoreSettings{}, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return StoreSettings{}, err
 		}
@@ -580,6 +591,91 @@ func (s *SettingsStore) SaveSpots(ctx context.Context, barCount, tableCount int)
 	s.cur.TableCount = tableCount
 	s.mu.Unlock()
 	return s.Get(), nil
+}
+
+// defaultShrinkFixedSpotsTx 作为未注入 POS 回调时的兜底实现（供 settings 独立单测兼容）：
+// 阻止缩容存在活跃未过期畅饮、未结消费或已绑定会员的台位，对已过期且无未付项的畅饮单自动关单而非硬删。
+func defaultShrinkFixedSpotsTx(ctx context.Context, tx pgx.Tx, barCount, tableCount int) error {
+	type openSpotOrder struct {
+		id       int64
+		spot     string
+		memberID *int64
+	}
+	orows, err := tx.Query(ctx, `select id, spot, member_id from orders where closed_at is null and (spot like 'bar-%' or spot like 'table-%') order by id for update`)
+	if err != nil {
+		return err
+	}
+	var opens []openSpotOrder
+	for orows.Next() {
+		var o openSpotOrder
+		if err := orows.Scan(&o.id, &o.spot, &o.memberID); err != nil {
+			orows.Close()
+			return err
+		}
+		opens = append(opens, o)
+	}
+	orows.Close()
+	if err := orows.Err(); err != nil {
+		return err
+	}
+
+	now := time.Now()
+	for _, o := range opens {
+		kind, num, ok := strings.Cut(o.spot, "-")
+		n, convErr := strconv.Atoi(num)
+		if !ok || convErr != nil || n < 1 || o.spot != kind+"-"+strconv.Itoa(n) {
+			continue
+		}
+		if (kind == "bar" && n > barCount) || (kind == "table" && n > tableCount) {
+			label := "小桌"
+			if kind == "bar" {
+				label = "吧台"
+			}
+
+			var ffID int64
+			var ffExpiresAt time.Time
+			ffErr := tx.QueryRow(ctx, `select id, expires_at from order_free_flows
+				where order_id=$1 and status='active' order by id desc limit 1 for update`, o.id).Scan(&ffID, &ffExpiresAt)
+			if ffErr == nil {
+				if now.Before(ffExpiresAt) {
+					return platform.UserErrf("%s %d 还有进行中的畅饮账单，请先结束畅饮再调小数量", label, n)
+				}
+				var unpaidCnt int
+				if err := tx.QueryRow(ctx, `select count(*)::int from order_items where order_id=$1 and paid_at is null`, o.id).Scan(&unpaidCnt); err != nil {
+					return err
+				}
+				if unpaidCnt > 0 {
+					return platform.UserErrf("%s %d 还有未结账单，请先结清再调小数量", label, n)
+				}
+				if _, err := tx.Exec(ctx, `update order_free_flows set status='ended', ended_at=expires_at where id=$1`, ffID); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `update orders set closed_at=$2 where id=$1 and closed_at is null`, o.id, now); err != nil {
+					return err
+				}
+				continue
+			} else if !errors.Is(ffErr, pgx.ErrNoRows) {
+				return ffErr
+			}
+
+			var busy bool
+			if err := tx.QueryRow(ctx, `select exists(select 1 from order_items where order_id=$1)
+				or exists(select 1 from payments where order_id=$1)
+				or exists(select 1 from order_free_flows where order_id=$1)`, o.id).Scan(&busy); err != nil {
+				return err
+			}
+			if busy {
+				return platform.UserErrf("%s %d 还有未结账单，请先结清再调小数量", label, n)
+			}
+			if o.memberID != nil {
+				return platform.UserErrf("%s %d 已绑定会员，请先处理该台位再调小数量", label, n)
+			}
+			if _, err := tx.Exec(ctx, `delete from orders where id=$1`, o.id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // SaveWebhook 仅更新 Webhook 接收地址、签名密钥与订阅事件，不影响门店基础与核算参数。
@@ -600,11 +696,18 @@ func (s *SettingsStore) SaveWebhook(ctx context.Context, rawURL, rawSecret strin
 	if err != nil {
 		return StoreSettings{}, err
 	}
-	if err := s.upsertPairs(ctx, map[string]string{
+	secretAction := "保留密钥"
+	if clearSecret {
+		secretAction = "清空密钥"
+	} else if strings.TrimSpace(rawSecret) != "" {
+		secretAction = "更新密钥"
+	}
+	detail := fmt.Sprintf("目标 %s · %s · %d 项事件", sanitizeWebhookAuditURL(urlStr), secretAction, len(cleanEvents))
+	if err := s.upsertPairsAudit(ctx, map[string]string{
 		"webhook_url":    urlStr,
 		"webhook_secret": secret,
 		"webhook_events": strings.Join(cleanEvents, ","),
-	}); err != nil {
+	}, "系统设置 · Webhook", detail); err != nil {
 		return StoreSettings{}, err
 	}
 
@@ -616,7 +719,7 @@ func (s *SettingsStore) SaveWebhook(ctx context.Context, rawURL, rawSecret strin
 	return s.Get(), nil
 }
 
-func (s *SettingsStore) saveCategoriesLocked(ctx context.Context, next []string) ([]string, error) {
+func (s *SettingsStore) saveCategoriesLocked(ctx context.Context, next []string, auditDetail string) ([]string, error) {
 	clean, err := platform.NormalizeBeerCategories(next)
 	if err != nil {
 		return nil, err
@@ -625,9 +728,9 @@ func (s *SettingsStore) saveCategoriesLocked(ctx context.Context, next []string)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.upsertPairs(ctx, map[string]string{
+	if err := s.upsertPairsAudit(ctx, map[string]string{
 		"beer_categories": string(catsJSON),
-	}); err != nil {
+	}, "系统设置 · 酒款分类", auditDetail); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -654,7 +757,7 @@ func (s *SettingsStore) AddBeerCategory(ctx context.Context, rawName string) ([]
 	if len(cur) >= platform.MaxBeerCategories {
 		return nil, platform.UserErrf("酒款分类最多 %d 个", platform.MaxBeerCategories)
 	}
-	return s.saveCategoriesLocked(ctx, append(cur, name))
+	return s.saveCategoriesLocked(ctx, append(cur, name), fmt.Sprintf("新增分类「%s」", name))
 }
 
 // DeleteBeerCategory 从当前预设列表删除指定酒款分类；至少保留 1 个。
@@ -669,9 +772,11 @@ func (s *SettingsStore) DeleteBeerCategory(ctx context.Context, rawName string) 
 	cur := s.BeerCategories()
 	next := make([]string, 0, len(cur))
 	found := false
+	matched := target
 	for _, c := range cur {
 		if strings.EqualFold(c, target) {
 			found = true
+			matched = c
 			continue
 		}
 		next = append(next, c)
@@ -682,12 +787,12 @@ func (s *SettingsStore) DeleteBeerCategory(ctx context.Context, rawName string) 
 	if len(next) == 0 {
 		return nil, platform.UserErr("至少保留 1 个酒款分类")
 	}
-	return s.saveCategoriesLocked(ctx, next)
+	return s.saveCategoriesLocked(ctx, next, fmt.Sprintf("移除分类「%s」", matched))
 }
 
 // ResetBeerCategories 将门店酒款分类恢复为系统默认分类列表。
 func (s *SettingsStore) ResetBeerCategories(ctx context.Context) ([]string, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.saveCategoriesLocked(ctx, platform.DefaultBeerCategories)
+	return s.saveCategoriesLocked(ctx, platform.DefaultBeerCategories, "恢复默认酒款分类")
 }

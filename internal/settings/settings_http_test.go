@@ -328,3 +328,59 @@ func TestSettingsHTTPSaveGeneralAndWebhookIsolated(t *testing.T) {
 		t.Fatalf("invalid SaveSpots should not mutate store, got %+v", store.Get())
 	}
 }
+
+func TestSettingsHTTPPublishesScreenChangedOnBrandAndCategoryChanges(t *testing.T) {
+	store := NewSettingsStore(nil, "PourOps")
+	bus := event.NewEventBus()
+	defer bus.Close(context.Background())
+
+	var screenEvents int
+	bus.Subscribe(func(ev event.Event) {
+		if ev.Type == event.EventScreenChanged {
+			screenEvents++
+		}
+	}, event.EventScreenChanged)
+
+	svc := NewService(store, nil, testRenderer())
+	svc.SetEventBus(bus)
+
+	// 1. 仅改核算参数未改品牌 -> 不发 screen.changed
+	formSameBrand := url.Values{
+		"brand":                {"PourOps"},
+		"default_sellable_pct": {"85"},
+		"default_margin_pct":   {"55"},
+	}
+	reqSame := httptest.NewRequest(http.MethodPost, "/admin/settings/general", strings.NewReader(formSameBrand.Encode()))
+	reqSame.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.SaveGeneral(httptest.NewRecorder(), reqSame)
+	if screenEvents != 0 {
+		t.Fatalf("unchanged brand should not emit screen.changed, got %d", screenEvents)
+	}
+
+	// 2. 改品牌 -> 发 screen.changed (1)
+	formNewBrand := url.Values{
+		"brand":                {"北岸精酿"},
+		"default_sellable_pct": {"85"},
+		"default_margin_pct":   {"55"},
+	}
+	reqNew := httptest.NewRequest(http.MethodPost, "/admin/settings/general", strings.NewReader(formNewBrand.Encode()))
+	reqNew.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.SaveGeneral(httptest.NewRecorder(), reqNew)
+	if screenEvents != 1 {
+		t.Fatalf("brand change should emit screen.changed, got %d", screenEvents)
+	}
+
+	// 3. 新增/删除/恢复分类均发 screen.changed (2, 3, 4)
+	addReq := httptest.NewRequest(http.MethodPost, "/admin/settings/categories/add", strings.NewReader("name=赛松"))
+	addReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.AddCategory(httptest.NewRecorder(), addReq)
+
+	delReq := httptest.NewRequest(http.MethodPost, "/admin/settings/categories/delete", strings.NewReader("name=赛松"))
+	delReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	svc.DeleteCategory(httptest.NewRecorder(), delReq)
+
+	svc.ResetCategories(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/admin/settings/categories/reset", nil))
+	if screenEvents != 4 {
+		t.Fatalf("expected 4 screen.changed events total, got %d", screenEvents)
+	}
+}
