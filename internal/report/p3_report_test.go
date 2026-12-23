@@ -76,8 +76,8 @@ func TestLoadOverviewTxFiltersAndSnapshot(t *testing.T) {
 	if o1.RetailCount != 1 || o1.LowCount != 1 || o1.OutCount != 1 { // 仅 low 在架，out 已归零自动下架
 		t.Fatalf("在售零售品统计不对: %+v", o1)
 	}
-	if o1.StockValue != 2*300+5000 {
-		t.Fatalf("库存成本 = %d, want %d（停用/软删除不计）", o1.StockValue, 2*300+5000)
+	if o1.StockValue != 2*300+4*500+5000 {
+		t.Fatalf("库存成本 = %d, want %d（含未归档停用有库存品，软删除不计）", o1.StockValue, 2*300+4*500+5000)
 	}
 	// 告警列表含低库存与自动下架售罄品，但手动停用有库存与软删除商品不能混进来。
 	if o1.Untapped != 1 || len(o1.LowStock) != 2 {

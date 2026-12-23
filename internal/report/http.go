@@ -17,6 +17,8 @@ import (
 	"pourops/internal/ui"
 )
 
+const reportRequestTimeout = 10 * time.Second
+
 type DashboardPage struct {
 	ui.Layout
 	Overview      Overview
@@ -33,6 +35,7 @@ type AnalyticsPage struct {
 	ui.Layout
 	Sales         SalesInsights
 	Audience      AudienceInsights
+	Campaign      CampaignInsights
 	InvalidPeriod bool
 	ReportPeriod  string
 	ReportStart   string
@@ -95,7 +98,8 @@ func parseReportWindow(r *http.Request) reportWindow {
 }
 
 func (s *Service) Dashboard(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(r.Context(), reportRequestTimeout)
+	defer cancel()
 	down := func(err error) {
 		if errors.Is(err, context.Canceled) {
 			return
@@ -124,8 +128,8 @@ func (s *Service) Dashboard(w http.ResponseWriter, r *http.Request) {
 		s.renderer.RenderStatus(w, r, http.StatusBadRequest, "admin/dashboard.html", data)
 		return
 	}
-	// 概览、销售与 POS 共用一个 RepeatableRead 只读事务：页面上的数字必须同一快照，
-	// 否则并发结账时库存和当日营业额会互相矛盾。
+	// 概览、销售、POS 与会员资金共用一个 RepeatableRead 只读事务：页面数字同源一致；
+	// 并合并 POSInsights 与 LoyaltyInsights 对 payments 的重复汇总扫描，降低连接池占位。
 	tx, err := beginReadOnlyTimeoutTx(ctx, s.pool)
 	if err != nil {
 		down(err)
@@ -140,11 +144,16 @@ func (s *Service) Dashboard(w http.ResponseWriter, r *http.Request) {
 		down(err)
 		return
 	}
-	if data.POS, err = LoadPOSInsights(ctx, tx, win.start, win.end); err != nil {
+	paySum, err := loadPaymentsPeriodSummary(ctx, tx, win.start, win.end)
+	if err != nil {
 		down(err)
 		return
 	}
-	if data.Loyalty, err = LoadLoyaltyInsights(ctx, tx, win.start, win.end, time.Now()); err != nil {
+	if data.POS, err = loadPOSInsightsWithSummary(ctx, tx, win.start, win.end, paySum); err != nil {
+		down(err)
+		return
+	}
+	if data.Loyalty, err = loadLoyaltyInsightsWithSummary(ctx, tx, win.start, win.end, time.Now(), paySum); err != nil {
 		down(err)
 		return
 	}
@@ -163,7 +172,8 @@ func (s *Service) currentCategories() []string {
 }
 
 func (s *Service) Analytics(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(r.Context(), reportRequestTimeout)
+	defer cancel()
 	down := func(err error) {
 		if errors.Is(err, context.Canceled) {
 			return
@@ -201,6 +211,10 @@ func (s *Service) Analytics(w http.ResponseWriter, r *http.Request) {
 		down(err)
 		return
 	}
+	if data.Campaign, err = LoadCampaignInsights(ctx, tx, win.start, win.end); err != nil {
+		down(err)
+		return
+	}
 	if err = tx.Commit(ctx); err != nil {
 		down(err)
 		return
@@ -209,12 +223,14 @@ func (s *Service) Analytics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) RecordsOrders(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), reportRequestTimeout)
+	defer cancel()
 	status := r.URL.Query().Get("status")
 	if !validOrderStatus(status) {
 		status = ""
 	}
 	beforeID := parseOrderBeforeCursor(r.URL.Query().Get("before"))
-	orders, hasNext, err := ListRecordOrdersCursor(r.Context(), s.pool, status, beforeID)
+	orders, hasNext, err := ListRecordOrdersCursor(ctx, s.pool, status, beforeID)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			log.Printf("records orders: %v", err)
@@ -242,12 +258,14 @@ func (s *Service) RecordsOrders(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) RecordsOrderDetail(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), reportRequestTimeout)
+	defer cancel()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id < 1 {
 		http.Error(w, "找不到这张单", http.StatusNotFound)
 		return
 	}
-	o, checkouts, unpaid, unlinked, err := LoadRecordDetail(r.Context(), s.pool, id)
+	o, checkouts, unpaid, unlinked, err := LoadRecordDetail(ctx, s.pool, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		http.Error(w, "找不到这张单", http.StatusNotFound)
 		return
@@ -268,12 +286,14 @@ func (s *Service) RecordsOrderDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) RecordsOperations(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), reportRequestTimeout)
+	defer cancel()
 	kind := r.URL.Query().Get("kind")
 	if !validOperationKind(kind) {
 		kind = ""
 	}
 	beforeAt, beforeID := parseEventCursor(r.URL.Query().Get("before"))
-	events, hasNext, err := ListLedgerEventsCursor(r.Context(), s.pool, kind, beforeAt, beforeID)
+	events, hasNext, err := ListLedgerEventsCursor(ctx, s.pool, kind, beforeAt, beforeID)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			log.Printf("records operations: %v", err)

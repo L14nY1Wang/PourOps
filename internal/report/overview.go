@@ -15,12 +15,12 @@ import (
 // Overview 是经营概览的当前库存快照，不受销售日期筛选影响。
 type Overview struct {
 	ActiveKegs, RetailCount, LowCount, OutCount, Untapped, WarnKegCount int
-	StockValue                                                          int
+	StockValue                                                          int64
 	LowStock                                                            []inventory.RetailItem
 	WarnKegs                                                            []inventory.Keg
 }
 
-func (o Overview) StockText() string { return platform.PriceText(o.StockValue) }
+func (o Overview) StockText() string { return platform.MoneyText64(o.StockValue) }
 
 // LoadOverview 单独开一个只读快照读概览；需要和销售/POS 统计同源时用 LoadOverviewTx。
 func LoadOverview(ctx context.Context, pool *pgxpool.Pool) (Overview, error) {
@@ -36,7 +36,10 @@ func LoadOverview(ctx context.Context, pool *pgxpool.Pool) (Overview, error) {
 	return o, tx.Commit(ctx)
 }
 
-// LoadOverviewTx 在调用方事务里读概览快照；手动停用的有库存商品与软删除商品不再挤占库存告警，库存归零自动下架的售罄品仍计入售罄告警。
+// LoadOverviewTx 在调用方事务里读概览快照：
+//   - 库存总成本计入：全部未归档且有库存零售品（含手动停用） + 未开酒桶 + 在售桶剩余未摊销成本，
+//     消除开桶上架或暂停零售品时账面库存资产瞬间蒸发；
+//   - 手动停用的有库存商品与软删除商品不再挤占库存告警，库存归零自动下架的售罄品仍计入售罄告警。
 func LoadOverviewTx(ctx context.Context, tx pgx.Tx) (Overview, error) {
 	var o Overview
 	err := tx.QueryRow(ctx, `
@@ -45,8 +48,29 @@ func LoadOverviewTx(ctx context.Context, tx pgx.Tx) (Overview, error) {
 		       (select count(*) from retail_items where active and archived_at is null and stock between 1 and $1),
 		       (select count(*) from retail_items where archived_at is null and stock <= 0),
 		       (select count(*) from kegs where tapped_at is null and finished_at is null),
-		       (select coalesce(sum(stock::bigint * cost_cents),0) from retail_items where active and archived_at is null)
-		         + (select coalesce(sum(cost_cents),0) from kegs where tapped_at is null and finished_at is null)`,
+		       (select coalesce(sum(stock::bigint * cost_cents), 0)::bigint
+		        from retail_items
+		        where archived_at is null and stock > 0)
+		       + (select coalesce(sum(cost_cents), 0)::bigint
+		          from kegs
+		          where tapped_at is null and finished_at is null)
+		       + (select coalesce(sum(greatest(k.cost_cents::bigint - coalesce(p.used_cost, 0), 0)), 0)::bigint
+		          from kegs k
+		          left join (
+		              select kp.keg_id,
+		                     coalesce(round(sum(
+		                         case when coalesce(kp.cost_cents, 0) > 0 then kp.cost_cents::numeric
+		                              when k2.cost_cents > 0 and k2.capacity_ml > 0 then k2.cost_cents::numeric * kp.ml / k2.capacity_ml
+		                              else 0 end
+		                     )), 0)::bigint as used_cost
+		              from keg_pours kp
+		              join kegs k2 on k2.id = kp.keg_id
+		              where kp.voided_at is null
+		                and k2.tapped_at is not null
+		                and k2.finished_at is null
+		              group by kp.keg_id
+		          ) p on p.keg_id = k.id
+		          where k.tapped_at is not null and k.finished_at is null)`,
 		inventory.LowStockThreshold,
 	).Scan(&o.ActiveKegs, &o.RetailCount, &o.LowCount, &o.OutCount, &o.Untapped, &o.StockValue)
 	if err != nil {

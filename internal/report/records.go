@@ -43,10 +43,10 @@ type RecordsPage struct {
 type RecordFreeFlow struct {
 	ID                 int64
 	RuleName           string
-	UnitPriceCents     int
-	TotalPaidCents     int
+	UnitPriceCents     int64
+	TotalPaidCents     int64
 	AllowedTaps        string
-	MaxUnitCents       int
+	MaxUnitCents       int64
 	Status             string
 	StartedAt          time.Time
 	ExpiresAt          time.Time
@@ -58,12 +58,10 @@ type RecordFreeFlow struct {
 	RecordedGrossCents int64
 }
 
-func (f RecordFreeFlow) TotalPaidText() string { return platform.PriceText(f.TotalPaidCents) }
-func (f RecordFreeFlow) RecordedGrossText() string {
-	return platform.PriceText(int(f.RecordedGrossCents))
-}
-func (f RecordFreeFlow) StartedText() string { return platform.DateTimeText(&f.StartedAt) }
-func (f RecordFreeFlow) ExpiresText() string { return platform.DateTimeText(&f.ExpiresAt) }
+func (f RecordFreeFlow) TotalPaidText() string     { return platform.MoneyText64(f.TotalPaidCents) }
+func (f RecordFreeFlow) RecordedGrossText() string { return platform.MoneyText64(f.RecordedGrossCents) }
+func (f RecordFreeFlow) StartedText() string       { return platform.DateTimeText(&f.StartedAt) }
+func (f RecordFreeFlow) ExpiresText() string       { return platform.DateTimeText(&f.ExpiresAt) }
 func (f RecordFreeFlow) EndedText() string {
 	if f.EndedAt == nil {
 		if f.Status != "ended" && !f.ExpiresAt.IsZero() && !time.Now().Before(f.ExpiresAt) {
@@ -86,7 +84,7 @@ func (f RecordFreeFlow) RestrictionText() string {
 	return loyalty.DiscountRule{
 		Kind:         "free_flow",
 		AllowedTaps:  f.AllowedTaps,
-		MaxUnitCents: f.MaxUnitCents,
+		MaxUnitCents: int(f.MaxUnitCents),
 	}.FreeFlowRestrictionText()
 }
 
@@ -100,6 +98,7 @@ type RecordOrder struct {
 	Discount   int64
 	Paid       int64
 	Pending    int64
+	Refunded   int64
 	MemberName string
 	Status     string
 	FreeFlows  []RecordFreeFlow
@@ -107,13 +106,15 @@ type RecordOrder struct {
 
 func (o RecordOrder) Label() string { return pos.SpotLabel(o.Spot) }
 
-// 金额用 int64 版本；MoneyText64 保留原来模板上的「¥」前缀，PriceText64 只有裸数字。
+// 金额统一用 int64 + MoneyText64，避免大额订单在 32 位转换或格式化时截断。
 func (o RecordOrder) TotalText() string    { return platform.MoneyText64(o.Total) }
 func (o RecordOrder) GrossText() string    { return platform.MoneyText64(o.Gross) }
 func (o RecordOrder) DiscountText() string { return platform.MoneyText64(o.Discount) }
 func (o RecordOrder) PaidText() string     { return platform.MoneyText64(o.Paid) }
 func (o RecordOrder) PendingText() string  { return platform.MoneyText64(o.Pending) }
+func (o RecordOrder) RefundedText() string { return platform.MoneyText64(o.Refunded) }
 func (o RecordOrder) HasDiscount() bool    { return o.Discount > 0 }
+func (o RecordOrder) HasRefund() bool      { return o.Refunded > 0 }
 
 func (o RecordOrder) OpenedText() string {
 	return platform.DateTimeText(&o.OpenedAt)
@@ -141,26 +142,26 @@ type RecordItem struct {
 	ID              int64
 	Kind            string
 	Name            string
-	UnitCents       int
+	UnitCents       int64
 	Qty             int
 	ML              int
-	DiscountCents   int
-	PaidCents       *int
+	DiscountCents   int64
+	PaidCents       *int64
 	PassRedeemedQty int
 	FreeFlowID      *int64
 	PaidAt          *time.Time
 	PaymentID       *int64
 }
 
-func (i RecordItem) Amount() int { return i.UnitCents * i.Qty }
-func (i RecordItem) NetAmount() int {
+func (i RecordItem) Amount() int64 { return i.UnitCents * int64(i.Qty) }
+func (i RecordItem) NetAmount() int64 {
 	if i.PaidCents != nil {
 		return *i.PaidCents
 	}
 	return i.Amount()
 }
-func (i RecordItem) AmountText() string    { return platform.PriceText(i.Amount()) }
-func (i RecordItem) NetAmountText() string { return platform.PriceText(i.NetAmount()) }
+func (i RecordItem) AmountText() string    { return platform.MoneyText64(i.Amount()) }
+func (i RecordItem) NetAmountText() string { return platform.MoneyText64(i.NetAmount()) }
 func (i RecordItem) QtyText() string       { return "×" + strconv.Itoa(i.Qty) }
 
 func (i RecordItem) KindText() string {
@@ -177,46 +178,55 @@ func (i RecordItem) KindText() string {
 
 func (i RecordItem) Detail() string {
 	if i.Kind == "beer" && i.ML > 0 {
-		return strconv.Itoa(i.ML) + "ml/杯 · " + platform.PriceText(i.UnitCents)
+		return strconv.Itoa(i.ML) + "ml/杯 · " + platform.MoneyText64(i.UnitCents)
 	}
-	return platform.PriceText(i.UnitCents)
+	return platform.MoneyText64(i.UnitCents)
 }
 
 type RecordPayment struct {
 	ID               int64
-	Amount           int
-	Gross            int
-	Discount         int
-	FreeFlowDiscount int
-	BalancePaid      int
-	ExternalPaid     int
+	Amount           int64
+	Gross            int64
+	Discount         int64
+	FreeFlowDiscount int64
+	BalancePaid      int64
+	ExternalPaid     int64
 	Items            int
 	Actor            string
 	Method           string
+	Provider         string
+	Reference        string
 	DiscountLabel    string
 	DiscountNote     string
 	MemberName       string
 	PointsSpent      int
 	PointsEarned     int
 	PassCups         int
+	RefundedCents    int64
+	RefundedAt       *time.Time
+	CanRefund        bool
 	CreatedAt        time.Time
 }
 
-func (p RecordPayment) AmountText() string           { return platform.PriceText(p.Amount) }
-func (p RecordPayment) GrossText() string            { return platform.PriceText(p.Gross) }
-func (p RecordPayment) DiscountText() string         { return platform.PriceText(p.Discount) }
-func (p RecordPayment) FreeFlowDiscountText() string { return platform.PriceText(p.FreeFlowDiscount) }
-func (p RecordPayment) EffectiveDiscount() int {
-	return max(0, p.Discount-p.FreeFlowDiscount)
+func (p RecordPayment) AmountText() string           { return platform.MoneyText64(p.Amount) }
+func (p RecordPayment) GrossText() string            { return platform.MoneyText64(p.Gross) }
+func (p RecordPayment) DiscountText() string         { return platform.MoneyText64(p.Discount) }
+func (p RecordPayment) FreeFlowDiscountText() string { return platform.MoneyText64(p.FreeFlowDiscount) }
+func (p RecordPayment) EffectiveDiscount() int64 {
+	return max(int64(0), p.Discount-p.FreeFlowDiscount)
 }
 func (p RecordPayment) EffectiveDiscountText() string {
-	return platform.PriceText(p.EffectiveDiscount())
+	return platform.MoneyText64(p.EffectiveDiscount())
 }
 func (p RecordPayment) HasEffectiveDiscount() bool { return p.EffectiveDiscount() > 0 }
-func (p RecordPayment) BalancePaidText() string    { return platform.PriceText(p.BalancePaid) }
-func (p RecordPayment) ExternalPaidText() string   { return platform.PriceText(p.ExternalPaid) }
+func (p RecordPayment) BalancePaidText() string    { return platform.MoneyText64(p.BalancePaid) }
+func (p RecordPayment) ExternalPaidText() string   { return platform.MoneyText64(p.ExternalPaid) }
 func (p RecordPayment) HasDiscount() bool          { return p.Discount > 0 || p.DiscountLabel != "" }
 func (p RecordPayment) MethodText() string         { return pos.PayMethodLabel(p.Method) }
+func (p RecordPayment) MethodLabel() string        { return pos.PayMethodLabel(p.Method) }
+func (p RecordPayment) IsRefunded() bool           { return p.RefundedAt != nil }
+func (p RecordPayment) RefundedText() string       { return platform.MoneyText64(p.RefundedCents) }
+func (p RecordPayment) RefundedAtText() string     { return platform.DateTimeText(p.RefundedAt) }
 func (p RecordPayment) CreatedText() string {
 	return platform.DateTimeText(&p.CreatedAt)
 }
@@ -253,27 +263,15 @@ func (e LedgerEvent) ActorText() string {
 	return e.Actor
 }
 
-var RecordKinds = []RecordOption{
-	{platform.OpPurchase, "进货"},
-	{platform.OpTap, "上架"},
-	{platform.OpUntap, "下架"},
-	{platform.OpManualSale, "手工售出"},
-	{platform.OpSaleVoid, "撤销售出"},
-	{platform.OpStock, "库存调整"},
-	{platform.OpRetailOn, "零售上架"},
-	{platform.OpRetailOff, "零售下架"},
-	{platform.OpScreenOn, "酒单上屏"},
-	{platform.OpScreenOff, "酒单下屏"},
-	{platform.OpMemberCreate, "新增会员"},
-	{platform.OpMemberRecharge, "会员充值"},
-	{platform.OpMemberAdjust, "会员调账"},
-	{platform.OpPassIssue, "办理月卡"},
-	{platform.OpPassRevoke, "作废月卡"},
-	{platform.OpDiscount, "人工折扣"},
-	{platform.OpFreeFlowStart, "开通畅饮"},
-	{platform.OpFreeFlowPour, "畅饮出酒"},
-	{platform.OpFreeFlowEnd, "结束畅饮"},
+func buildRecordKinds() []RecordOption {
+	out := make([]RecordOption, 0, len(platform.OpKindOptions))
+	for _, opt := range platform.OpKindOptions {
+		out = append(out, RecordOption{Value: opt.Value, Label: opt.Label})
+	}
+	return out
 }
+
+var RecordKinds = buildRecordKinds()
 
 var RecordKindOptions = append([]RecordOption{{"", "全部"}}, RecordKinds...)
 
@@ -325,7 +323,9 @@ const recordItemsAgg = `
 	from order_items where order_id = o.id`
 
 const recordPaysAgg = `
-	select (sum(amount_cents))::bigint as paid, count(*)::int as pays
+	select (sum(amount_cents) filter (where refunded_at is null))::bigint as paid,
+	       count(*)::int as pays,
+	       (sum(refunded_cents))::bigint as refunded
 	from payments where order_id = o.id`
 
 const recordOrderCols = `
@@ -334,6 +334,7 @@ const recordOrderCols = `
 	coalesce(s.discount, 0)::bigint as discount,
 	coalesce(s.pending, 0)::bigint as pending,
 	coalesce(p.paid, 0)::bigint as paid,
+	coalesce(p.refunded, 0)::bigint as refunded,
 	coalesce(m.name, '') as member_name,
 	case when o.closed_at is not null then 'settled'
 	     when coalesce(p.pays, 0) > 0 then 'partial'
@@ -349,7 +350,7 @@ const recordDetailSelect = `
 
 func scanRecordOrder(row pgx.Row) (RecordOrder, error) {
 	var o RecordOrder
-	err := row.Scan(&o.ID, &o.Spot, &o.OpenedAt, &o.ClosedAt, &o.Total, &o.Gross, &o.Discount, &o.Pending, &o.Paid, &o.MemberName, &o.Status)
+	err := row.Scan(&o.ID, &o.Spot, &o.OpenedAt, &o.ClosedAt, &o.Total, &o.Gross, &o.Discount, &o.Pending, &o.Paid, &o.Refunded, &o.MemberName, &o.Status)
 	return o, err
 }
 
@@ -472,8 +473,8 @@ func LoadRecordDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (Record
 		return o, nil, nil, nil, err
 	}
 	ffRows, err := tx.Query(ctx, `
-		select ff.id, ff.rule_name, ff.unit_price_cents, ff.total_paid_cents,
-		       ff.allowed_taps, ff.max_unit_cents, ff.status,
+		select ff.id, ff.rule_name, ff.unit_price_cents::bigint, ff.total_paid_cents::bigint,
+		       ff.allowed_taps, ff.max_unit_cents::bigint, ff.status,
 		       ff.started_at, ff.expires_at, ff.ended_at, ff.actor, ff.note,
 		       coalesce(sum(oi.qty) filter (where oi.kind='beer' and oi.paid_at is not null), 0)::int,
 		       coalesce(sum(oi.ml * oi.qty) filter (where oi.kind='beer' and oi.paid_at is not null), 0)::int,
@@ -502,10 +503,13 @@ func LoadRecordDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (Record
 		return o, nil, nil, nil, err
 	}
 
-	prows, err := tx.Query(ctx, `select p.id, p.amount_cents, coalesce(p.gross_cents, p.amount_cents), p.discount_cents, p.free_flow_discount_cents,
-		p.balance_paid_cents, coalesce(p.external_paid_cents, p.amount_cents), p.items_count, p.actor, p.method,
+	prows, err := tx.Query(ctx, `select p.id, p.amount_cents::bigint, coalesce(p.gross_cents, p.amount_cents)::bigint,
+		p.discount_cents::bigint, p.free_flow_discount_cents::bigint,
+		p.balance_paid_cents::bigint, coalesce(p.external_paid_cents, p.amount_cents)::bigint,
+		p.items_count, p.actor, p.method, coalesce(p.provider, ''), coalesce(p.reference, ''),
 		p.discount_label, p.discount_note, coalesce(m.name, ''), p.points_spent, p.points_earned,
-		coalesce((select sum(u.cups)::int from member_pass_usages u where u.payment_id = p.id), 0), p.created_at
+		coalesce((select sum(u.cups)::int from member_pass_usages u where u.payment_id = p.id), 0),
+		p.refunded_cents::bigint, p.refunded_at, p.created_at
 		from payments p
 		left join members m on m.id = p.member_id
 		where p.order_id=$1 order by p.id`, id)
@@ -517,11 +521,12 @@ func LoadRecordDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (Record
 	for prows.Next() {
 		var p RecordPayment
 		if err := prows.Scan(&p.ID, &p.Amount, &p.Gross, &p.Discount, &p.FreeFlowDiscount, &p.BalancePaid, &p.ExternalPaid,
-			&p.Items, &p.Actor, &p.Method, &p.DiscountLabel, &p.DiscountNote, &p.MemberName,
-			&p.PointsSpent, &p.PointsEarned, &p.PassCups, &p.CreatedAt); err != nil {
+			&p.Items, &p.Actor, &p.Method, &p.Provider, &p.Reference, &p.DiscountLabel, &p.DiscountNote, &p.MemberName,
+			&p.PointsSpent, &p.PointsEarned, &p.PassCups, &p.RefundedCents, &p.RefundedAt, &p.CreatedAt); err != nil {
 			prows.Close()
 			return o, nil, nil, nil, err
 		}
+		p.CanRefund = p.RefundedAt == nil
 		at[p.ID] = len(checkouts)
 		checkouts = append(checkouts, RecordCheckout{Payment: p})
 	}
@@ -530,7 +535,8 @@ func LoadRecordDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (Record
 		return o, nil, nil, nil, err
 	}
 
-	irows, err := tx.Query(ctx, `select id, kind, name, unit_cents, qty, ml, discount_cents, paid_cents, pass_redeemed_qty, free_flow_id, paid_at, payment_id
+	irows, err := tx.Query(ctx, `select id, kind, name, unit_cents::bigint, qty, ml, discount_cents::bigint,
+		paid_cents::bigint, pass_redeemed_qty, free_flow_id, paid_at, payment_id
 		from order_items where order_id=$1 order by id`, id)
 	if err != nil {
 		return o, nil, nil, nil, err
@@ -561,18 +567,45 @@ func LoadRecordDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (Record
 	return o, checkouts, unpaid, unlinked, nil
 }
 
+// ledgerEventsCursorQuery 使用 4 组静态 SQL 分支，避免 pgx 第 6 次复用 Generic Plan 时因 ($1=” OR kind=$1) 击穿索引。
+func ledgerEventsCursorQuery(kind string, beforeAt *time.Time, beforeID int64) (string, []any) {
+	limit := recordPageSize + 1
+	switch {
+	case kind == "" && beforeAt == nil:
+		return `select id, occurred_at, kind, subject, detail, actor
+			from operation_events
+			order by occurred_at desc, id desc
+			limit $1`, []any{limit}
+	case kind == "" && beforeAt != nil:
+		return `select id, occurred_at, kind, subject, detail, actor
+			from operation_events
+			where (occurred_at, id) < ($1, $2)
+			order by occurred_at desc, id desc
+			limit $3`, []any{*beforeAt, beforeID, limit}
+	case kind != "" && beforeAt == nil:
+		return `select id, occurred_at, kind, subject, detail, actor
+			from operation_events
+			where kind = $1
+			order by occurred_at desc, id desc
+			limit $2`, []any{kind, limit}
+	default:
+		return `select id, occurred_at, kind, subject, detail, actor
+			from operation_events
+			where kind = $1
+			  and (occurred_at, id) < ($2, $3)
+			order by occurred_at desc, id desc
+			limit $4`, []any{kind, *beforeAt, beforeID, limit}
+	}
+}
+
 func ListLedgerEventsCursor(ctx context.Context, pool *pgxpool.Pool, kind string, beforeAt *time.Time, beforeID int64) ([]LedgerEvent, bool, error) {
 	tx, err := beginReadOnlyTimeoutTx(ctx, pool)
 	if err != nil {
 		return nil, false, err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `select id, occurred_at, kind, subject, detail, actor
-		from operation_events
-		where ($1 = '' or kind = $1)
-		  and ($2::timestamptz is null or (occurred_at, id) < ($2, $3))
-		order by occurred_at desc, id desc
-		limit $4`, kind, beforeAt, beforeID, recordPageSize+1)
+	query, args := ledgerEventsCursorQuery(kind, beforeAt, beforeID)
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return nil, false, err
 	}

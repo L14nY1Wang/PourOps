@@ -163,7 +163,13 @@ func TestReportP2CostSnapshotFinishedWasteAndUncostedRevenue(t *testing.T) {
 		t.Fatal(err)
 	}
 	execSQL(t, pool, `update keg_pours set poured_at=$2 where keg_id=$1`, kegFinishedID, ts(10, 20))
-	execSQL(t, pool, `update kegs set finished_at=$2 where id=$1`, kegFinishedID, ts(11, 20))
+	// 走真实结桶状态机冻结 keg_cost_adjustments（6000 分未摊销损耗），再把结桶与分录时刻回放到 11 号营业日；
+	// 事后即使改桶成本也不得改写历史冻结损耗。
+	if _, err := inventory.UntapBeerResult(ctx, pool, beerID); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, pool, `update kegs set finished_at=$2, cost_cents=99999 where id=$1`, kegFinishedID, ts(11, 20))
+	execSQL(t, pool, `update keg_cost_adjustments set occurred_at=$2 where keg_id=$1`, kegFinishedID, ts(11, 20))
 
 	var kegSnapID int64
 	if err := pool.QueryRow(ctx, `insert into kegs (beer_id, capacity_ml, cost_cents, tapped_at)
