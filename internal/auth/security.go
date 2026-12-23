@@ -20,8 +20,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"pourops/internal/platform"
 	"pourops/internal/ui"
@@ -132,6 +134,31 @@ func twoFactorKey() ([]byte, error) {
 	return key, nil
 }
 
+// ValidateTwoFactorStartup 在服务启动期执行 Fail-Fast 校验：
+// 若显式设置了 TWO_FACTOR_KEY 则必须合法；若库中已有账号开启两步验证，TWO_FACTOR_KEY 不可缺失或非法。
+func ValidateTwoFactorStartup(ctx context.Context, pool *pgxpool.Pool) error {
+	raw := strings.TrimSpace(platform.Env(twoFactorKeyEnv, ""))
+	if raw != "" {
+		if _, err := twoFactorKey(); err != nil {
+			return err
+		}
+	}
+	if pool == nil {
+		return nil
+	}
+	var enabledCount int
+	if err := pool.QueryRow(ctx, `select count(*)::int from users where totp_secret <> ''`).Scan(&enabledCount); err != nil {
+		return fmt.Errorf("检查两步验证账号状态失败: %w", err)
+	}
+	if enabledCount == 0 {
+		return nil
+	}
+	if _, err := twoFactorKey(); err != nil {
+		return fmt.Errorf("已有 %d 个账号开启两步验证，但 %w", enabledCount, err)
+	}
+	return nil
+}
+
 func twoFactorAAD(uid int64) []byte {
 	return []byte("bar-2fa:" + strconv.FormatInt(uid, 10))
 }
@@ -221,7 +248,7 @@ func newRecoveryCodes() ([]string, []string, error) {
 	return codes, hashes, nil
 }
 
-// ConsumeSecondFactor 在调用方已锁住的 users 行上消费一次动态码或恢复码。
+// ConsumeSecondFactor 在事务内自包含锁住 users 行并消费一次动态码或恢复码。
 // 绝不降级成单密码放行。
 func (s *Service) ConsumeSecondFactor(ctx context.Context, tx pgx.Tx, id int64, code string) (bool, error) {
 	code = strings.TrimSpace(code)
@@ -232,7 +259,7 @@ func (s *Service) ConsumeSecondFactor(ctx context.Context, tx pgx.Tx, id int64, 
 	var blocked *time.Time
 	err := tx.QueryRow(ctx,
 		`select totp_secret, totp_last_step, recovery_hashes, otp_failures, otp_lock_level, otp_blocked_until
-		   from users where id=$1`, id).
+		   from users where id=$1 for update`, id).
 		Scan(&secret, &lastStep, &hashes, &failures, &lockLevel, &blocked)
 	if err != nil {
 		return false, err
@@ -335,8 +362,26 @@ func (s *Service) AccountLogoutAll(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/admin/login", http.StatusSeeOther)
 		return
 	}
-	if _, err := s.pool.Exec(r.Context(), `update users set auth_version = auth_version + 1 where id=$1`, u.ID); err != nil {
+	ctx := r.Context()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		log.Printf("logout all begin (%d): %v", u.ID, err)
+		platform.RedirectErr(w, r, "/account/security", "下线所有设备失败，请稍后重试")
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `update users set auth_version = auth_version + 1 where id=$1`, u.ID); err != nil {
 		log.Printf("logout all (%d): %v", u.ID, err)
+		platform.RedirectErr(w, r, "/account/security", "下线所有设备失败，请稍后重试")
+		return
+	}
+	if err := platform.LogOperation(ctx, tx, opAuthSecurity, "账号 · "+u.Username, "下线所有设备"); err != nil {
+		log.Printf("logout all log (%d): %v", u.ID, err)
+		platform.RedirectErr(w, r, "/account/security", "下线所有设备失败，请稍后重试")
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		log.Printf("logout all commit (%d): %v", u.ID, err)
 		platform.RedirectErr(w, r, "/account/security", "下线所有设备失败，请稍后重试")
 		return
 	}
@@ -356,7 +401,7 @@ func (s *Service) AccountChangePassword(w http.ResponseWriter, r *http.Request) 
 	view := SecurityView{TwoFactor: u.TwoFactor}
 	nw := r.FormValue("new_password")
 	switch {
-	case len(nw) < 6:
+	case utf8.RuneCountInString(nw) < 6:
 		s.securityPage(w, r, view, "新密码至少 6 位")
 		return
 	case len(nw) > 1024:
@@ -415,10 +460,19 @@ func (s *Service) AccountChangePassword(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if !ok {
+			var newVer int64
+			_ = tx.QueryRow(ctx, `select auth_version from users where id=$1`, u.ID).Scan(&newVer)
 			s.acctLimiter.recordFailure(acctKey)
 			if err := tx.Commit(ctx); err != nil {
 				log.Printf("change password 2fa commit (%d): %v", u.ID, err)
 				http.Error(w, "保存失败，请稍后重试", http.StatusInternalServerError)
+				return
+			}
+			if newVer > version {
+				clearSetupCookie(w, r)
+				clearCookie(w, r, SessionCookie, "/")
+				clearCookie(w, r, ChallengeCookie, "/admin/login")
+				platform.RedirectErr(w, r, "/admin/login", "两步验证连续失败次数过多，当前会话已失效，请重新登录")
 				return
 			}
 			s.securityPage(w, r, view, "动态码或恢复码不对")
@@ -428,6 +482,11 @@ func (s *Service) AccountChangePassword(w http.ResponseWriter, r *http.Request) 
 	if _, err := tx.Exec(ctx,
 		`update users set password_hash=$2, auth_version=auth_version+1 where id=$1`, u.ID, HashPassword(nw)); err != nil {
 		log.Printf("change password update (%d): %v", u.ID, err)
+		http.Error(w, "保存失败，请稍后重试", http.StatusInternalServerError)
+		return
+	}
+	if err := platform.LogOperation(ctx, tx, opAuthSecurity, "账号 · "+u.Username, "修改账号密码"); err != nil {
+		log.Printf("change password log (%d): %v", u.ID, err)
 		http.Error(w, "保存失败，请稍后重试", http.StatusInternalServerError)
 		return
 	}
@@ -627,6 +686,11 @@ func (s *Service) AccountEnable2FA(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "启用两步验证失败，请稍后重试", http.StatusInternalServerError)
 		return
 	}
+	if err := platform.LogOperation(ctx, tx, opAuthSecurity, "账号 · "+u.Username, "开启两步验证"); err != nil {
+		log.Printf("enable 2fa log (%d): %v", u.ID, err)
+		http.Error(w, "启用两步验证失败，请稍后重试", http.StatusInternalServerError)
+		return
+	}
 	if err := tx.Commit(ctx); err != nil {
 		log.Printf("enable 2fa commit (%d): %v", u.ID, err)
 		http.Error(w, "启用两步验证失败，请稍后重试", http.StatusInternalServerError)
@@ -697,10 +761,19 @@ func (s *Service) AccountDisable2FA(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !ok {
+			var newVer int64
+			_ = tx.QueryRow(ctx, `select auth_version from users where id=$1`, u.ID).Scan(&newVer)
 			s.acctLimiter.recordFailure(acctKey)
 			if err := tx.Commit(ctx); err != nil {
 				log.Printf("disable 2fa commit (%d): %v", u.ID, err)
 				http.Error(w, "关闭两步验证失败，请稍后重试", http.StatusInternalServerError)
+				return
+			}
+			if newVer > version {
+				clearSetupCookie(w, r)
+				clearCookie(w, r, SessionCookie, "/")
+				clearCookie(w, r, ChallengeCookie, "/admin/login")
+				platform.RedirectErr(w, r, "/admin/login", "两步验证连续失败次数过多，当前会话已失效，请重新登录")
 				return
 			}
 			s.securityPage(w, r, view, "动态码或恢复码不对")
@@ -711,6 +784,11 @@ func (s *Service) AccountDisable2FA(w http.ResponseWriter, r *http.Request) {
 		`update users set totp_secret='', totp_last_step=-1, recovery_hashes='{}',
 		        otp_failures=0, otp_lock_level=0, otp_blocked_until=null, auth_version=auth_version+1 where id=$1`, u.ID); err != nil {
 		log.Printf("disable 2fa update (%d): %v", u.ID, err)
+		http.Error(w, "关闭两步验证失败，请稍后重试", http.StatusInternalServerError)
+		return
+	}
+	if err := platform.LogOperation(ctx, tx, opAuthSecurity, "账号 · "+u.Username, "关闭两步验证"); err != nil {
+		log.Printf("disable 2fa log (%d): %v", u.ID, err)
 		http.Error(w, "关闭两步验证失败，请稍后重试", http.StatusInternalServerError)
 		return
 	}

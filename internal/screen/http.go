@@ -2,9 +2,14 @@ package screen
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -107,8 +112,49 @@ func (s *Service) PlaylistJSON(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+const sseWriteTimeout = 3 * time.Second
+
+func normalizeScreenIP(addr netip.Addr) string {
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
+func screenClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if platform.TrustProxy() {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if cand := strings.TrimSpace(parts[i]); cand != "" {
+					if addr, err := netip.ParseAddr(cand); err == nil {
+						return normalizeScreenIP(addr)
+					}
+				}
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if addr, err := netip.ParseAddr(xri); err == nil {
+				return normalizeScreenIP(addr)
+			}
+		}
+	}
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		return normalizeScreenIP(addr)
+	}
+	return raw
+}
+
 func (s *Service) Playlist(w http.ResponseWriter, r *http.Request) {
-	beers, err := catalog.ListBeers(r.Context(), s.pool, false)
+	beers, err := catalog.ListScreenBeers(r.Context(), s.pool)
 	if err != nil {
 		log.Printf("screen playlist: %v", err)
 		http.Error(w, "暂时无法读取酒单", http.StatusInternalServerError)
@@ -120,7 +166,7 @@ func (s *Service) Playlist(w http.ResponseWriter, r *http.Request) {
 		cats = s.settings.BeerCategories()
 	}
 	for _, b := range beers {
-		if b.No == "" {
+		if strings.TrimSpace(b.No) == "" {
 			continue
 		}
 		cat := platform.CategoryLabel(b.Category)
@@ -157,8 +203,7 @@ func (s *Service) Playlist(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) Events(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
@@ -166,23 +211,41 @@ func (s *Service) Events(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "screen hub unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	ch, hubDone, ok := s.hub.SubscribeChecked()
+	ch, hubDone, ok := s.hub.SubscribeForIP(screenClientIP(r), defaultMaxSSEPerIP)
 	if !ok {
 		http.Error(w, "屏幕订阅连接数已达上限", http.StatusServiceUnavailable)
 		return
 	}
 	defer s.hub.Unsubscribe(ch)
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
+	curVer := s.hub.Version()
+	var lastVer uint64
+	hasLastVer := false
+	if rawLast := strings.TrimSpace(r.Header.Get("Last-Event-ID")); rawLast != "" {
+		if parsed, err := strconv.ParseUint(rawLast, 10, 64); err == nil {
+			lastVer = parsed
+			hasLastVer = true
+		}
+	}
 
 	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+	w.WriteHeader(http.StatusOK)
+	if hasLastVer && curVer != lastVer {
+		if _, err := w.Write([]byte(fmt.Sprintf("id: %d\ndata: changed\n\n", curVer))); err != nil {
+			return
+		}
+	}
+	if err := rc.Flush(); err != nil {
+		return
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	writeSSE := func(msg []byte) bool {
-		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
 		if _, err := w.Write(msg); err != nil {
 			return false
 		}
@@ -201,8 +264,12 @@ func (s *Service) Events(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-hubDone:
 			return
-		case <-ch:
-			if !writeSSE([]byte("data: changed\n\n")) {
+		case _, open := <-ch:
+			if !open {
+				return
+			}
+			ver := s.hub.Version()
+			if !writeSSE([]byte(fmt.Sprintf("id: %d\ndata: changed\n\n", ver))) {
 				return
 			}
 		case <-ping.C:

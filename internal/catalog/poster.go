@@ -58,10 +58,32 @@ type PosterStore struct {
 	mu                sync.RWMutex
 	client            *http.Client
 	allowPrivateHosts bool
+	onLocalized       func()
 	bgCtx             context.Context
 	bgCancel          context.CancelFunc
 	bgWG              sync.WaitGroup
 	closed            bool
+}
+
+// PosterDirStats 汇总本地酒标目录的文件数与磁盘总占用。
+type PosterDirStats struct {
+	Count      int
+	TotalBytes int64
+}
+
+func (st PosterDirStats) SizeText() string {
+	const (
+		kb = 1024
+		mb = 1024 * kb
+	)
+	switch {
+	case st.TotalBytes >= mb:
+		return fmt.Sprintf("%.2f MB", float64(st.TotalBytes)/float64(mb))
+	case st.TotalBytes >= kb:
+		return fmt.Sprintf("%.1f KB", float64(st.TotalBytes)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", st.TotalBytes)
+	}
 }
 
 func NewPosterStore(dir string) (*PosterStore, error) {
@@ -120,6 +142,52 @@ func (s *PosterStore) Dir() string {
 		return ""
 	}
 	return s.dir
+}
+
+// SetOnLocalized 注册远程酒标本地化完成后的回调（如发布 EventScreenChanged 通知电视大屏刷新）。
+func (s *PosterStore) SetOnLocalized(fn func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onLocalized = fn
+	s.mu.Unlock()
+}
+
+func (s *PosterStore) notifyLocalized() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	fn := s.onLocalized
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// Stats 统计酒标目录内受管理本地图片文件的总数与总字节数。
+func (s *PosterStore) Stats() PosterDirStats {
+	if s == nil || s.dir == "" {
+		return PosterDirStats{}
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return PosterDirStats{}
+	}
+	var st PosterDirStats
+	for _, e := range entries {
+		if e.IsDir() || !validPosterNameRe.MatchString(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		st.Count++
+		st.TotalBytes += info.Size()
+	}
+	return st
 }
 
 // SetHTTPClientForTest 仅供测试注入 httptest HTTP 客户端，可选允许访问本机回环地址。
@@ -607,10 +675,64 @@ func CleanupUnusedPosters(ctx context.Context, pool *pgxpool.Pool, store *Poster
 	}
 }
 
+// CleanupOrphanPosters 扫描本地酒标目录，安全回收修改时间早于 minAge 且在 beers/beer_catalog 中均无引用的孤儿图片。
+func CleanupOrphanPosters(ctx context.Context, pool *pgxpool.Pool, store *PosterStore, minAge time.Duration) (int, error) {
+	if pool == nil || store == nil || store.dir == "" {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(store.dir)
+	if err != nil {
+		return 0, err
+	}
+	cutoff := time.Now().Add(-minAge)
+	removed := 0
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return removed, ctx.Err()
+		}
+		if e.IsDir() || !validPosterNameRe.MatchString(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if minAge > 0 && info.ModTime().After(cutoff) {
+			continue
+		}
+		posterURL := PosterURLPrefix + e.Name()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return removed, err
+		}
+		if err := LockPosterURLTx(ctx, tx, posterURL); err != nil {
+			_ = tx.Rollback(ctx)
+			return removed, err
+		}
+		var used bool
+		err = tx.QueryRow(ctx, `select exists(select 1 from beers where poster_url=$1)
+			or exists(select 1 from beer_catalog where poster_url=$1)`, posterURL).Scan(&used)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return removed, err
+		}
+		if !used {
+			if err := store.Delete(posterURL); err != nil {
+				log.Printf("cleanup orphan poster (%s): %v", posterURL, err)
+			} else {
+				removed++
+			}
+		}
+		_ = tx.Commit(ctx)
+	}
+	return removed, nil
+}
+
 const localizeWorkers = 3
 
 // LocalizeAllPosters 并发受限（3 worker）地将存量远程 http(s) 酒标拉取并落盘，统一替换 beers 与 beer_catalog 中的路径。
-func LocalizeAllPosters(ctx context.Context, pool *pgxpool.Pool, store *PosterStore) int {
+// 若至少本地化成功 1 张图，会调用 PosterStore 已注册回调及可选 onChanged 回调（用于触发电视大屏刷新）。
+func LocalizeAllPosters(ctx context.Context, pool *pgxpool.Pool, store *PosterStore, onChanged ...func()) int {
 	if pool == nil || store == nil {
 		return 0
 	}
@@ -638,7 +760,16 @@ func LocalizeAllPosters(ctx context.Context, pool *pgxpool.Pool, store *PosterSt
 		return 0
 	}
 
-	return localizeURLsBounded(ctx, pool, store, urls)
+	n := localizeURLsBounded(ctx, pool, store, urls)
+	if n > 0 {
+		store.notifyLocalized()
+		for _, fn := range onChanged {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+	return n
 }
 
 // TriggerAsyncLocalize 在导入等请求提交后后台异步本地化指定远程酒标，不阻塞 HTTP 响应。
@@ -678,7 +809,9 @@ func TriggerAsyncLocalize(pool *pgxpool.Pool, store *PosterStore, urls []string)
 		defer store.bgWG.Done()
 		bgCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 		defer cancel()
-		localizeURLsBounded(bgCtx, pool, store, clean)
+		if n := localizeURLsBounded(bgCtx, pool, store, clean); n > 0 {
+			store.notifyLocalized()
+		}
 	}()
 }
 

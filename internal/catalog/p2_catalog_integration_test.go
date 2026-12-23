@@ -399,7 +399,30 @@ func TestImportRollbackPreservesSharedPosterAndDeletesOrphan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	items := []ImportItem{
+	// 1) 静态校验失败（CostCents=-1）应在事务与落盘之前直接失败，不向磁盘写入孤儿图片。
+	badItems := []ImportItem{
+		{
+			Beer:   CatalogBeer{Brewery: "A", Name: "正常新酒2", CapacityML: DefaultCapacityML},
+			Mask:   ImportFieldMask{Brewery: true, CapacityML: true},
+			Poster: &PosterPayload{Filename: "orphan.jpg", Data: orphanImg},
+		},
+		{
+			Beer: CatalogBeer{Brewery: "A", Name: "触发预检失败的非法成本酒", CostCents: -1},
+			Mask: ImportFieldMask{Brewery: true, CostCents: true},
+		},
+	}
+	if _, err := ImportCatalogBeersWithPosters(ctx, pool, store, badItems, "merge", platform.DefaultBeerCategories); err == nil {
+		t.Fatal("非法成本条目应触发整批导入失败")
+	}
+	if store.Exists(orphanURL) {
+		t.Fatalf("预检失败应在写盘前拦截，不应留下孤儿酒标 %s", orphanURL)
+	}
+
+	// 2) 事务阶段失败回滚（例如上下文已取消导致 DB Begin/Tx 失败）时：
+	// 已落盘但被在库 beers 引用的共享酒标不得被误删，未被引用的新建酒标必须清理。
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	rollbackItems := []ImportItem{
 		{
 			Beer:   CatalogBeer{Brewery: "A", Name: "正常新酒1", CapacityML: DefaultCapacityML},
 			Mask:   ImportFieldMask{Brewery: true, CapacityML: true},
@@ -410,13 +433,9 @@ func TestImportRollbackPreservesSharedPosterAndDeletesOrphan(t *testing.T) {
 			Mask:   ImportFieldMask{Brewery: true, CapacityML: true},
 			Poster: &PosterPayload{Filename: "orphan.jpg", Data: orphanImg},
 		},
-		{
-			Beer: CatalogBeer{Brewery: "A", Name: "触发回滚的非法成本酒", CostCents: -1},
-			Mask: ImportFieldMask{Brewery: true, CostCents: true},
-		},
 	}
-	if _, err := ImportCatalogBeersWithPosters(ctx, pool, store, items, "merge", platform.DefaultBeerCategories); err == nil {
-		t.Fatal("空酒名条目应触发整批导入回滚")
+	if _, err := ImportCatalogBeersWithPosters(canceledCtx, pool, store, rollbackItems, "merge", platform.DefaultBeerCategories); err == nil {
+		t.Fatal("已取消上下文应导致 DB 事务回滚失败")
 	}
 	if !store.Exists(sharedURL) {
 		t.Fatalf("回滚清理不得误删已被在库 beers 引用的共享酒标 %s", sharedURL)

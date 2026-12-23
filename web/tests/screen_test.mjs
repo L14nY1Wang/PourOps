@@ -57,7 +57,7 @@ function walk(root) {
 
 const byTag = (root, tag) => walk(root).filter(n => n.tagName === tag.toUpperCase());
 
-function boot({ routes = {}, cache = null, breakCache = false, search = '', width = 1920, height = 1080, events = false, fakeTimers = false } = {}) {
+function boot({ routes = {}, cache = null, breakCache = false, search = '', width = 1920, height = 1080, events = false, fakeTimers = false, abortController = false, fullscreenImpl = undefined } = {}) {
   const ids = new Map();
   const mk = id => { const n = new Node('div'); n.id = id; ids.set(id, n); return n; };
   const board = mk('board');
@@ -81,25 +81,33 @@ function boot({ routes = {}, cache = null, breakCache = false, search = '', widt
     },
   };
 
+  const bodyListeners = {};
+  body.addEventListener = (ev, fn) => { (bodyListeners[ev] ||= []).push(fn); };
+
+  const docElement = fullscreenImpl === undefined
+    ? { requestFullscreen() { return Promise.resolve(); } }
+    : fullscreenImpl;
   const document = {
     fullscreenElement: null,
     body,
-    documentElement: { requestFullscreen() {} },
+    documentElement: docElement,
     createElement: t => new Node(t),
     createTextNode: t => { const n = new Node('#text'); n.textContent = t; return n; },
     createDocumentFragment: () => { const f = new Node('#fragment'); f.fragment = true; return f; },
     getElementById: id => ids.get(id) || null,
     querySelector: sel => (sel === '.hint' ? hint : null),
     addEventListener() {},
-    exitFullscreen() {},
+    exitFullscreen() { return Promise.resolve(); },
   };
 
   const calls = [];
+  const fetchOpts = [];
   const images = [];
-  const fetch = url => {
+  const fetch = (url, opts) => {
     calls.push(url);
+    fetchOpts.push(opts || {});
     const route = routes[url];
-    if (typeof route === 'function') return route();
+    if (typeof route === 'function') return route(opts || {});
     if (!(url in routes)) {
       return Promise.resolve({ ok: false, status: 404, json: () => Promise.reject(new Error('404')) });
     }
@@ -157,12 +165,13 @@ function boot({ routes = {}, cache = null, breakCache = false, search = '', widt
     getComputedStyle: () => ({ fontSize: '16px', rowGap: '0px' }),
   };
   if (events) { sandbox.EventSource = EventSource; sandbox.window.EventSource = EventSource; }
+  if (abortController) { sandbox.AbortController = AbortController; sandbox.window.AbortController = AbortController; }
 
   vm.createContext(sandbox);
   new vm.Script(code, { filename: 'screen/index.html' }).runInContext(sandbox);
 
   const flush = () => new Promise(r => setTimeout(r, 20));
-  return { board, brand, clock, count, body, hint, calls, esUrls, esInstances, timers, runTimers, images, flush, store };
+  return { board, brand, clock, count, body, bodyListeners, hint, calls, fetchOpts, esUrls, esInstances, timers, runTimers, images, flush, store };
 }
 
 const EMPTY = { brand: 'NEW PIER', show_clock: true, items: [] };
@@ -596,4 +605,73 @@ const menu = (n, extra = () => ({})) => ({
   assert.equal(writeCount, 1, '酒单变化后应更新 localStorage');
 }
 
-console.log('web/templates/screen/screen.html: 14 组回归通过');
+// 15. CSS 兼容性：所有 color-mix(...) 前均存在旧 TV WebView 可解析的标准颜色/渐变回退。
+{
+  const lines = html.split('\n');
+  let mixCount = 0;
+  for (let idx = 0; idx < lines.length; idx++) {
+    if (!lines[idx].includes('color-mix(')) continue;
+    mixCount++;
+    const prevBlock = lines.slice(Math.max(0, idx - 4), idx).join('\n');
+    assert.ok(
+      /rgba\(|var\(--ink\)|var\(--tone\)/.test(prevBlock),
+      `第 ${idx + 1} 行 color-mix 缺少前置兼容回退声明`,
+    );
+  }
+  assert.equal(mixCount, 3, '应校验全部 3 处 color-mix 兼容回退');
+}
+
+// 16. 电视屏加固：art.referrerPolicy='no-referrer'、坏响应不订阅 SSE、12s fetch 超时中止、无全屏 API 或拒绝时不抛错。
+{
+  const r = boot({
+    routes: {
+      '/api/screen/playlist': { items: [{ no: '01', name: '隐私图款', poster: 'https://cdn.example/p.png' }] },
+    },
+    fullscreenImpl: { requestFullscreen() { return Promise.reject(new Error('not allowed')); } },
+  });
+  await r.flush();
+  const img = byTag(r.board.children[0], 'img')[0];
+  assert.equal(img.referrerPolicy, 'no-referrer', '海报图片必须带 no-referrer');
+  for (const fn of r.bodyListeners.dblclick || []) fn();
+  await r.flush();
+
+  const noFS = boot({
+    routes: { '/api/screen/playlist': { items: [] } },
+    fullscreenImpl: {},
+  });
+  await noFS.flush();
+  for (const fn of noFS.bodyListeners.dblclick || []) fn();
+
+  // API 返回非法结构（非 items 数组）时不得订阅 SSE
+  const bad = boot({
+    events: true,
+    routes: { '/api/screen/playlist': { invalid: true } },
+  });
+  await bad.flush();
+  assert.equal(bad.esUrls.length, 0, '非法 API 响应不应启动 SSE 订阅');
+
+  // 挂起的 fetch 应在 12s 超时后被 AbortController 中止并回退到兜底逻辑
+  let aborted = false;
+  const hung = boot({
+    fakeTimers: true,
+    abortController: true,
+    routes: {
+      '/api/screen/playlist': opts => new Promise((_, reject) => {
+        assert.ok(opts.signal, 'fetch 必须携带 AbortSignal');
+        opts.signal.addEventListener('abort', () => {
+          aborted = true;
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      }),
+    },
+  });
+  assert.ok(hung.timers.some(t => t.ms === 12000), 'load() 应注册 12s 超时定时器');
+  hung.runTimers();
+  await hung.flush();
+  assert.equal(aborted, true, '12s 定时器触发后应中止挂起的 fetch');
+  assert.ok(hung.body.classList.contains('empty'), '超时回退后应进入空态等待下次轮询');
+}
+
+console.log('web/templates/screen/screen.html: 16 组回归通过');

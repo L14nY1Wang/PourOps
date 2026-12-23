@@ -500,16 +500,16 @@ func TestCatalogZIPWriteFailsWithoutEOCDOnMissingPoster(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareExport: %v", err)
 	}
-	// 删除磁盘酒标文件模拟竞态：WriteTo 必须报错且不能写 EOCD 目录尾部。
+	// 删除磁盘酒标文件模拟竞态：WriteArchive 必须报错且不能写 EOCD 目录尾部。
 	if err := store.Delete(posterURL); err != nil {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := prepared.WriteTo(&buf); err == nil {
-		t.Fatal("酒标文件缺失时 WriteTo 应返回错误")
+	if err := prepared.WriteArchive(&buf); err == nil {
+		t.Fatal("酒标文件缺失时 WriteArchive 应返回错误")
 	}
 	if _, zerr := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len())); zerr == nil {
-		t.Fatal("WriteTo 失败后不应写出合法 EOCD 中央目录")
+		t.Fatal("WriteArchive 失败后不应写出合法 EOCD 中央目录")
 	}
 }
 

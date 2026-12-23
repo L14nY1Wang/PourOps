@@ -147,6 +147,25 @@ func ListBeers(ctx context.Context, pool *pgxpool.Pool, onScreenOnly bool) ([]Be
 	return out, rows.Err()
 }
 
+// ListScreenBeers 仅查询电视大屏展示的有编号酒款，将 no <> ” 过滤下推至 SQL。
+func ListScreenBeers(ctx context.Context, pool *pgxpool.Pool) ([]Beer, error) {
+	rows, err := pool.Query(ctx, `select `+beerCols+` from beers where btrim(no) <> '' order by sort_order, no, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Beer
+	for rows.Next() {
+		b, err := scanBeer(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
 func GetBeer(ctx context.Context, pool *pgxpool.Pool, id int64) (Beer, error) {
 	return scanBeer(pool.QueryRow(ctx, `select `+beerCols+` from beers where id=$1`, id))
 }
@@ -262,14 +281,28 @@ func ToggleBeer(ctx context.Context, pool *pgxpool.Pool, id int64) (bool, error)
 	}
 	defer tx.Rollback(ctx)
 
-	var on bool
+	var curOn bool
 	var brewery, name string
-	err = tx.QueryRow(ctx, `update beers set on_screen = not on_screen, updated_at=now() where id=$1
-		returning on_screen, coalesce(brewery,''), name`, id).Scan(&on, &brewery, &name)
+	err = tx.QueryRow(ctx, `select on_screen, coalesce(brewery,''), name from beers where id=$1 for update`, id).
+		Scan(&curOn, &brewery, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, platform.UserErr("酒款不存在")
 	}
 	if err != nil {
+		return false, err
+	}
+	on := !curOn
+	if on {
+		var hasActiveKeg bool
+		if err := tx.QueryRow(ctx, `select exists(select 1 from kegs where beer_id=$1 and tapped_at is not null and finished_at is null)`, id).
+			Scan(&hasActiveKeg); err != nil {
+			return false, err
+		}
+		if !hasActiveKeg {
+			return false, platform.UserErr("该酒款当前没有在售酒桶，请先开桶上架再设为上屏在售")
+		}
+	}
+	if _, err := tx.Exec(ctx, `update beers set on_screen = $2, updated_at=now() where id=$1`, id, on); err != nil {
 		return false, err
 	}
 	kind, detail := platform.OpScreenOff, "下屏"
