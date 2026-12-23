@@ -2,6 +2,7 @@ package loyalty
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,7 +15,7 @@ import (
 	"pourops/internal/ui"
 )
 
-// DiscountBPSLabel 将万分比折率格式化为中文折扣文案（如 9500 -> 95折，9000 -> 9折）。
+// DiscountBPSLabel 将万分比折率格式化为中文折扣文案（如 9500 -> 95折，9000 -> 9折，900 -> 0.9折）。
 func DiscountBPSLabel(bps int) string {
 	switch {
 	case bps <= 0:
@@ -23,7 +24,7 @@ func DiscountBPSLabel(bps int) string {
 		return "无折扣"
 	case bps%1000 == 0:
 		return strconv.Itoa(bps/1000) + "折"
-	case bps%100 == 0:
+	case bps >= 1000 && bps%100 == 0:
 		return strconv.Itoa(bps/100) + "折"
 	default:
 		return strconv.FormatFloat(float64(bps)/1000, 'f', -1, 64) + "折"
@@ -291,6 +292,23 @@ func (p PassInfo) ScopeText() string       { return ScopeLabel(p.Scope) }
 func (p PassInfo) BenefitTypeText() string { return BenefitTypeLabel(p.BenefitType) }
 func (p PassInfo) DiscountText() string    { return DiscountBPSLabel(p.DiscountBPS) }
 func (p PassInfo) PriceText() string       { return platform.PriceText(p.PriceCents) }
+func (p PassInfo) PayMethodText() string {
+	switch strings.ToLower(strings.TrimSpace(p.PayMethod)) {
+	case "cash":
+		return "现金"
+	case "card":
+		return "刷卡"
+	case "balance":
+		return "储值"
+	case "other":
+		return "其他"
+	default:
+		return "扫码"
+	}
+}
+func (p PassInfo) IsExhaustedFreeQuota() bool {
+	return p.BenefitType == "free_quota" && p.TotalLimit > 0 && p.UsedTotal >= p.TotalLimit
+}
 func (p PassInfo) MaxUnitText() string {
 	if p.MaxUnitCents <= 0 {
 		return "不限"
@@ -325,6 +343,9 @@ func (p PassInfo) StatusLabel() string {
 	if p.StartsAt.After(now) {
 		return "待生效（续费排队）"
 	}
+	if p.IsExhaustedFreeQuota() {
+		return "总次数已用完"
+	}
 	if p.HasFreeQuota() {
 		if rem := p.RemainingToday(); rem > 0 {
 			return fmt.Sprintf("生效中 · 今剩 %d 杯", rem)
@@ -334,7 +355,7 @@ func (p PassInfo) StatusLabel() string {
 	return "生效中"
 }
 func (p PassInfo) StatusBadgeClass() string {
-	if p.Status == "revoked" || !p.ExpiresAt.After(time.Now()) {
+	if p.Status == "revoked" || !p.ExpiresAt.After(time.Now()) || p.IsExhaustedFreeQuota() {
 		return "bg-secondary"
 	}
 	if p.StartsAt.After(time.Now()) {
@@ -667,6 +688,23 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		if !req.Rule.AllowStaff && !privileged {
 			return PricingResult{}, platform.UserErr("当前账号无权使用「" + req.Rule.Name + "」，请联系店长或 BOSS")
 		}
+		switch req.Rule.Kind {
+		case "percent":
+			if req.Rule.DiscountBPS < 100 || req.Rule.DiscountBPS > 10000 {
+				return PricingResult{}, platform.UserErr("折扣规则折率配置异常")
+			}
+		case "fixed":
+			if req.Rule.FixedCents < 0 {
+				return PricingResult{}, platform.UserErr("折扣规则立减金额配置异常")
+			}
+		case "round_down":
+			if req.Rule.RoundUnitCents < 0 {
+				return PricingResult{}, platform.UserErr("折扣规则抹零单位配置异常")
+			}
+		case "comp":
+		default:
+			return PricingResult{}, platform.UserErr("不支持的折扣规则类型")
+		}
 	}
 	if req.Custom != nil {
 		if !privileged {
@@ -685,27 +723,37 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 			return PricingResult{}, platform.UserErr("不支持的自定义折扣类型")
 		}
 	}
-	if req.Member != nil && !req.Member.Active {
-		return PricingResult{}, platform.UserErr("该会员已停用")
+	if req.Member != nil {
+		if !req.Member.Active {
+			return PricingResult{}, platform.UserErr("该会员已停用")
+		}
+		if req.Member.BalanceCents < 0 || req.Member.Points < 0 {
+			return PricingResult{}, platform.UserErr("会员余额或积分状态异常")
+		}
 	}
 
 	cfg := req.LoyaltyCfg.Normalized()
 	rems := make([]int, len(req.Lines))
 	lineOut := make([]LinePricing, len(req.Lines))
-	grossTotal := 0
+	var grossTotal64 int64
 	for i, l := range req.Lines {
 		if l.UnitCents < 0 || l.Qty <= 0 {
 			return PricingResult{}, platform.UserErr("账单商品单价或数量异常")
 		}
-		g := l.UnitCents * l.Qty
+		g64 := int64(l.UnitCents) * int64(l.Qty)
+		if g64 > math.MaxInt32 || grossTotal64+g64 > math.MaxInt32 {
+			return PricingResult{}, platform.UserErr("单笔结算金额超出系统上限")
+		}
+		g := int(g64)
 		rems[i] = g
-		grossTotal += g
+		grossTotal64 += g64
 		lineOut[i] = LinePricing{
 			ItemID:     l.ItemID,
 			Kind:       l.Kind,
 			GrossCents: g,
 		}
 	}
+	grossTotal := int(grossTotal64)
 
 	now := req.Now
 	if now.IsZero() {
@@ -741,12 +789,17 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		if res.FreeFlowCups > 0 {
 			ffID := req.ActiveFreeFlow.ID
 			res.FreeFlowID = &ffID
-			labels = append(labels, fmt.Sprintf("%s畅饮记账%d杯", req.ActiveFreeFlow.RuleName, res.FreeFlowCups))
+			ffLbl := req.ActiveFreeFlow.RuleName
+			if strings.Contains(ffLbl, "畅饮") {
+				labels = append(labels, fmt.Sprintf("%s记账%d杯", ffLbl, res.FreeFlowCups))
+			} else {
+				labels = append(labels, fmt.Sprintf("%s畅饮记账%d杯", ffLbl, res.FreeFlowCups))
+			}
 		}
 	}
 
-	// 1. 月卡配额免单（若选择了免单规则 comp，则保留月卡今日配额不浪费；已被畅饮覆盖的杯型不消耗月卡）
-	if !isComp && req.UsePass && req.Member != nil && req.Member.ActivePass != nil {
+	// 1. 月卡配额免单（仅跳过会被免单规则 comp 覆盖范围的商品，避免浪费配额；已被畅饮覆盖的杯型不消耗月卡）
+	if req.UsePass && req.Member != nil && req.Member.ActivePass != nil && req.Member.ActivePass.IsActiveAt(now) {
 		pass := req.Member.ActivePass
 		avail := pass.RemainingToday()
 		if req.PassCupsRequested > 0 && req.PassCupsRequested < avail {
@@ -759,6 +812,9 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 			}
 			var slots []cupSlot
 			for i, l := range req.Lines {
+				if isComp && scopeMatches(req.Rule.Scope, l.Kind) {
+					continue
+				}
 				if rems[i] <= 0 || l.UnitCents <= 0 || !scopeMatches(pass.Scope, l.Kind) {
 					continue
 				}
@@ -768,7 +824,7 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 				if pass.CapMode == "block" && pass.MaxUnitCents > 0 && l.UnitCents > pass.MaxUnitCents {
 					continue
 				}
-				for q := 0; q < l.Qty; q++ {
+				for q := 0; q < min(l.Qty, avail); q++ {
 					slots = append(slots, cupSlot{lineIdx: i, unitCents: l.UnitCents})
 				}
 			}
@@ -826,12 +882,13 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		if req.Member != nil && req.Member.TierDiscountBPS > 0 && req.Member.TierDiscountBPS < 10000 {
 			var sum int
 			tierIdxs, sum = eligibleIndices(req.Member.TierScope)
-			tierDisc = (sum*(10000-req.Member.TierDiscountBPS) + 5000) / 10000
+			tierDisc = int((int64(sum)*int64(10000-req.Member.TierDiscountBPS) + 5000) / 10000)
 		}
-		if req.UsePass && req.Member != nil && req.Member.ActivePass != nil && req.Member.ActivePass.HasDiscount() {
+		if req.UsePass && req.Member != nil && req.Member.ActivePass != nil &&
+			req.Member.ActivePass.IsActiveAt(now) && req.Member.ActivePass.HasDiscount() {
 			var sum int
 			passIdxs, sum = eligibleIndices(req.Member.ActivePass.Scope)
-			passPctDisc = (sum*(10000-req.Member.ActivePass.DiscountBPS) + 5000) / 10000
+			passPctDisc = int((int64(sum)*int64(10000-req.Member.ActivePass.DiscountBPS) + 5000) / 10000)
 		}
 		if passPctDisc > tierDisc && passPctDisc > 0 {
 			alloc := allocateProRata(rems, passIdxs, passPctDisc)
@@ -870,11 +927,12 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		var disc int
 		switch rule.Kind {
 		case "percent":
-			disc = (sum*(10000-rule.DiscountBPS) + 5000) / 10000
+			disc = int((int64(sum)*int64(10000-rule.DiscountBPS) + 5000) / 10000)
 		case "fixed":
 			disc = min(rule.FixedCents, sum)
 		case "round_down":
-			if rule.RoundUnitCents > 0 && sum > 0 {
+			// 抹零只把正数账单向下取整到正倍数，不能把不足抹零单位的金额直接抹成 0 元免单
+			if rule.RoundUnitCents > 0 && sum > rule.RoundUnitCents {
 				disc = sum % rule.RoundUnitCents
 			}
 		case "comp":
@@ -890,7 +948,7 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 			}
 			res.ManualDiscountCents += disc
 			labels = append(labels, rule.Name)
-		} else if rule.Kind == "comp" {
+		} else if rule.Kind == "comp" && len(idxs) > 0 {
 			labels = append(labels, rule.Name)
 		}
 		return nil
@@ -920,7 +978,7 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 		var disc int
 		switch req.Custom.Kind {
 		case "percent":
-			disc = (sum*(10000-req.Custom.DiscountBPS) + 5000) / 10000
+			disc = int((int64(sum)*int64(10000-req.Custom.DiscountBPS) + 5000) / 10000)
 		case "fixed":
 			disc = min(req.Custom.FixedCents, sum)
 		}
@@ -941,13 +999,17 @@ func CalculateCheckout(req PricingRequest) (PricingResult, error) {
 	if req.UsePoints && req.Member != nil && req.Member.Points > 0 && cfg.PointsRedeemRate > 0 && cfg.PointsMaxPct > 0 {
 		idxs, sum := eligibleIndices("all")
 		if sum > 0 {
-			maxByPct := (sum * cfg.PointsMaxPct) / 100
-			maxAffordable := int((int64(req.Member.Points) * 100) / int64(cfg.PointsRedeemRate))
-			ptsCents := min(maxByPct, maxAffordable)
+			maxByPct := int((int64(sum) * int64(cfg.PointsMaxPct)) / 100)
+			maxPtsByCap := int((int64(maxByPct) * int64(cfg.PointsRedeemRate)) / 100)
+			pointsSpent := min(req.Member.Points, maxPtsByCap)
+			ptsCents := int((int64(pointsSpent) * 100) / int64(cfg.PointsRedeemRate))
+			if ptsCents > maxByPct {
+				ptsCents = maxByPct
+			}
 			if ptsCents > 0 {
-				pointsSpent := int((int64(ptsCents)*int64(cfg.PointsRedeemRate) + 99) / 100)
-				if pointsSpent > req.Member.Points {
-					pointsSpent = req.Member.Points
+				exactPts := int((int64(ptsCents)*int64(cfg.PointsRedeemRate) + 99) / 100)
+				if exactPts > 0 && exactPts < pointsSpent {
+					pointsSpent = exactPts
 				}
 				alloc := allocateProRata(rems, idxs, ptsCents)
 				for i, d := range alloc {

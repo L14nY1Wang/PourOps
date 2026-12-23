@@ -66,6 +66,9 @@ func (f RecordFreeFlow) StartedText() string { return platform.DateTimeText(&f.S
 func (f RecordFreeFlow) ExpiresText() string { return platform.DateTimeText(&f.ExpiresAt) }
 func (f RecordFreeFlow) EndedText() string {
 	if f.EndedAt == nil {
+		if f.Status != "ended" && !f.ExpiresAt.IsZero() && !time.Now().Before(f.ExpiresAt) {
+			return "已到期未清台"
+		}
 		return "进行中"
 	}
 	return platform.DateTimeText(f.EndedAt)
@@ -312,10 +315,11 @@ func validOperationKind(v string) bool {
 	return false
 }
 
-// 单价 × 数量按 bigint 相乘后再聚合，避免 int32 溢出把大额订单算成负数。
+// 单价 × 数量按 bigint 相乘后再聚合，避免 int32 溢出把大额订单算成负数；
+// 畅饮活动内的 0 元记账啤酒不计入原价 gross（畅饮费已单独计入），保证 Gross - Discount == Total 恒成立。
 const recordItemsAgg = `
 	select (sum(coalesce(paid_cents, unit_cents::bigint * qty)))::bigint as total,
-	       (sum(unit_cents::bigint * qty))::bigint as gross,
+	       (sum(unit_cents::bigint * qty) filter (where kind <> 'beer' or free_flow_id is null))::bigint as gross,
 	       (sum(discount_cents) filter (where free_flow_id is null))::bigint as discount,
 	       (sum(unit_cents::bigint * qty) filter (where paid_at is null))::bigint as pending
 	from order_items where order_id = o.id`

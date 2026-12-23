@@ -724,6 +724,16 @@
   color: var(--muted) !important;
 }
 
+.badge.bg-info {
+  background: var(--soft-accent) !important;
+  color: var(--accent) !important;
+}
+
+.badge.bg-light {
+  background: var(--default) !important;
+  color: var(--foreground) !important;
+}
+
 .alert {
   display: block;
   padding: 12px 15px;
@@ -1289,16 +1299,27 @@
 }
 
 .op-badge--free_flow_start,
-.op-badge--free_flow_pour {
+.op-badge--free_flow_pour,
+.op-badge--member_create,
+.op-badge--member_recharge,
+.op-badge--pass_issue {
   background: var(--soft-accent);
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
-.op-badge--free_flow_end {
+.op-badge--free_flow_end,
+.op-badge--member_adjust,
+.op-badge--discount {
   background: var(--soft-warning);
   color: var(--warning-text);
   border-color: color-mix(in srgb, var(--warning-color) 26%, transparent);
+}
+
+.op-badge--pass_revoke {
+  background: var(--soft-danger);
+  color: var(--danger-text);
+  border-color: color-mix(in srgb, var(--danger-color) 24%, transparent);
 }
 
 [data-theme="dark"] .op-badge--stock {

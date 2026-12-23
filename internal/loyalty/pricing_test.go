@@ -364,3 +364,373 @@ func TestHybridPassQuotaVsDiscountSavedAndPoints(t *testing.T) {
 		t.Fatalf("ComputeEarnedPoints(12800, 1.5x) = %d, want 192", got)
 	}
 }
+
+func TestDiscountBPSLabel(t *testing.T) {
+	cases := []struct {
+		bps  int
+		want string
+	}{
+		{bps: 100, want: "0.1折"},
+		{bps: 500, want: "0.5折"},
+		{bps: 900, want: "0.9折"},
+		{bps: 9000, want: "9折"},
+		{bps: 9500, want: "95折"},
+		{bps: 9550, want: "9.55折"},
+		{bps: 0, want: "免单"},
+		{bps: 10000, want: "无折扣"},
+	}
+	for _, tc := range cases {
+		if got := DiscountBPSLabel(tc.bps); got != tc.want {
+			t.Fatalf("DiscountBPSLabel(%d) = %q, 期望 %q", tc.bps, got, tc.want)
+		}
+	}
+}
+
+func TestRoundDownNeverZeroesSmallBills(t *testing.T) {
+	rule := &DiscountRule{
+		ID:             10,
+		Name:           "抹零到十元",
+		Kind:           "round_down",
+		RoundUnitCents: 1000,
+		Scope:          "all",
+		AllowStaff:     true,
+		Active:         true,
+	}
+	cases := []struct {
+		name       string
+		unitCents  int
+		wantManual int
+		wantAmount int
+		wantLabel  string
+	}{
+		{name: "低于抹零单位不抹零", unitCents: 800, wantManual: 0, wantAmount: 800, wantLabel: ""},
+		{name: "等于抹零单位不抹零", unitCents: 1000, wantManual: 0, wantAmount: 1000, wantLabel: ""},
+		{name: "高于抹零单位抹到整倍", unitCents: 1250, wantManual: 250, wantAmount: 1000, wantLabel: "抹零到十元"},
+		{name: "高于抹零单位的整倍数不抹零", unitCents: 2000, wantManual: 0, wantAmount: 2000, wantLabel: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := CalculateCheckout(PricingRequest{
+				Lines:      []OrderLineInput{{ItemID: 1, Kind: "beer", Name: "拉格", UnitCents: tc.unitCents, Qty: 1, ML: 330}},
+				Rule:       rule,
+				ActorRole:  ui.RoleStaff,
+				LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+			})
+			if err != nil {
+				t.Fatalf("CalculateCheckout(%d) 意外失败: %v", tc.unitCents, err)
+			}
+			if res.ManualDiscountCents != tc.wantManual || res.AmountCents != tc.wantAmount || res.DiscountLabel != tc.wantLabel {
+				t.Fatalf("抹零结果不符(原价=%d): got manual=%d amount=%d label=%q, 期望 manual=%d amount=%d label=%q",
+					tc.unitCents, res.ManualDiscountCents, res.AmountCents, res.DiscountLabel,
+					tc.wantManual, tc.wantAmount, tc.wantLabel)
+			}
+		})
+	}
+
+	// 叠加会员折后金额落入 <= RoundUnitCents 时，抹零同样不能把订单清零
+	stackRule := *rule
+	stackRule.StackWithMember = true
+	member := &MemberSnapshot{
+		ID:              1,
+		Name:            "九折会员",
+		TierName:        "黑金会员",
+		TierDiscountBPS: 9000,
+		TierScope:       "all",
+		Active:          true,
+	}
+	res, err := CalculateCheckout(PricingRequest{
+		Lines:      []OrderLineInput{{ItemID: 1, Kind: "beer", Name: "拉格", UnitCents: 1050, Qty: 1, ML: 330}},
+		Member:     member,
+		Rule:       &stackRule,
+		ActorRole:  ui.RoleStaff,
+		LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("叠加会员折抹零失败: %v", err)
+	}
+	if res.MemberDiscountCents != 105 || res.ManualDiscountCents != 0 || res.AmountCents != 945 {
+		t.Fatalf("会员折后金额不足抹零单位不应被清零: got=%+v", res)
+	}
+}
+
+func TestCalculateCheckoutEnforcesPassActiveWindow(t *testing.T) {
+	now := time.Date(2026, 6, 15, 20, 0, 0, 0, time.UTC)
+	lines := []OrderLineInput{
+		{ItemID: 1, Kind: "beer", Name: "IPA", UnitCents: 5000, Qty: 1, ML: 330},
+		{ItemID: 2, Kind: "retail", Name: "花生", UnitCents: 3000, Qty: 1, ML: 0},
+	}
+
+	passTypes := []struct {
+		name        string
+		benefitType string
+		dailyLimit  int
+		discountBPS int
+	}{
+		{name: "free_quota", benefitType: "free_quota", dailyLimit: 2, discountBPS: 10000},
+		{name: "discount", benefitType: "discount", dailyLimit: 0, discountBPS: 8500},
+		{name: "hybrid", benefitType: "hybrid", dailyLimit: 1, discountBPS: 8500},
+	}
+	invalidStates := []struct {
+		name      string
+		startsAt  time.Time
+		expiresAt time.Time
+		status    string
+	}{
+		{name: "刚过期边界", startsAt: now.Add(-24 * time.Hour), expiresAt: now, status: "active"},
+		{name: "已过期", startsAt: now.Add(-48 * time.Hour), expiresAt: now.Add(-time.Minute), status: "active"},
+		{name: "待生效续费卡", startsAt: now.Add(time.Minute), expiresAt: now.Add(30 * 24 * time.Hour), status: "active"},
+		{name: "已作废", startsAt: now.Add(-time.Hour), expiresAt: now.Add(24 * time.Hour), status: "revoked"},
+	}
+
+	for _, pt := range passTypes {
+		// 对照组：处于生效期时应能触发月卡优惠
+		activeMember := &MemberSnapshot{
+			ID:     1,
+			Name:   "生效测试会员",
+			Active: true,
+			ActivePass: &PassInfo{
+				ID:          100,
+				PlanName:    "测试月卡",
+				Scope:       "all",
+				BenefitType: pt.benefitType,
+				DailyLimit:  pt.dailyLimit,
+				DiscountBPS: pt.discountBPS,
+				StartsAt:    now.Add(-time.Hour),
+				ExpiresAt:   now.Add(24 * time.Hour),
+				Status:      "active",
+			},
+		}
+		ctrl, err := CalculateCheckout(PricingRequest{
+			Lines:      lines,
+			Member:     activeMember,
+			Now:        now,
+			UsePass:    true,
+			ActorRole:  ui.RoleStaff,
+			LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+		})
+		if err != nil {
+			t.Fatalf("%s 对照组算价失败: %v", pt.name, err)
+		}
+		if ctrl.PassDiscountCents <= 0 {
+			t.Fatalf("%s 生效月卡对照组应产生月卡优惠，实际=%+v", pt.name, ctrl)
+		}
+
+		for _, st := range invalidStates {
+			t.Run(pt.name+"/"+st.name, func(t *testing.T) {
+				member := &MemberSnapshot{
+					ID:     1,
+					Name:   "失效测试会员",
+					Active: true,
+					ActivePass: &PassInfo{
+						ID:          101,
+						PlanName:    "测试月卡",
+						Scope:       "all",
+						BenefitType: pt.benefitType,
+						DailyLimit:  pt.dailyLimit,
+						DiscountBPS: pt.discountBPS,
+						StartsAt:    st.startsAt,
+						ExpiresAt:   st.expiresAt,
+						Status:      st.status,
+					},
+				}
+				res, err := CalculateCheckout(PricingRequest{
+					Lines:      lines,
+					Member:     member,
+					Now:        now,
+					UsePass:    true,
+					ActorRole:  ui.RoleStaff,
+					LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+				})
+				if err != nil {
+					t.Fatalf("CalculateCheckout 失败: %v", err)
+				}
+				if res.PassDiscountCents != 0 || res.PassQuotaSavedCents != 0 || res.PassCupsUsed != 0 ||
+					res.MemberPassID != nil || res.AmountCents != 8000 || res.DiscountLabel != "" {
+					t.Fatalf("非生效状态月卡(%s/%s)不得生效: got=%+v", pt.name, st.name, res)
+				}
+			})
+		}
+	}
+}
+
+func TestCalculateCheckoutScopedComp(t *testing.T) {
+	now := time.Date(2026, 6, 15, 20, 0, 0, 0, time.UTC)
+	compRetail := &DiscountRule{
+		ID:         5,
+		Name:       "零售免单",
+		Kind:       "comp",
+		Scope:      "retail",
+		AllowStaff: false,
+		Active:     true,
+	}
+	member := &MemberSnapshot{
+		ID:     3,
+		Name:   "持卡会员",
+		Active: true,
+		ActivePass: &PassInfo{
+			ID:          30,
+			PlanName:    "啤酒月卡",
+			Scope:       "beer",
+			BenefitType: "free_quota",
+			DailyLimit:  1,
+			StartsAt:    now.Add(-time.Hour),
+			ExpiresAt:   now.Add(24 * time.Hour),
+			Status:      "active",
+		},
+	}
+
+	// 1. 桶装 ¥58 + 零售 ¥20 + 生效啤酒月卡：桶装用月卡免 1 杯，零售由 comp 免单，最终应付 0
+	resMixed, err := CalculateCheckout(PricingRequest{
+		Lines: []OrderLineInput{
+			{ItemID: 1, Kind: "beer", Name: "世涛", UnitCents: 5800, Qty: 1, ML: 330},
+			{ItemID: 2, Kind: "retail", Name: "薯片", UnitCents: 2000, Qty: 1, ML: 0},
+		},
+		Member:     member,
+		Now:        now,
+		UsePass:    true,
+		Rule:       compRetail,
+		ActorRole:  ui.RoleBoss,
+		LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("限定零售免单混合算价失败: %v", err)
+	}
+	if resMixed.PassCupsUsed != 1 || resMixed.PassDiscountCents != 5800 ||
+		resMixed.ManualDiscountCents != 2000 || resMixed.AmountCents != 0 || resMixed.DiscountCents != 7800 {
+		t.Fatalf("限定零售免单混合结果不符: got=%+v", resMixed)
+	}
+	if resMixed.DiscountLabel != "啤酒月卡免1杯 + 零售免单" {
+		t.Fatalf("混合优惠文案 = %q, 期望 %q", resMixed.DiscountLabel, "啤酒月卡免1杯 + 零售免单")
+	}
+
+	// 2. 仅桶装 ¥58 且无月卡：零售免单不命中，原价实付且不误标免单规则名
+	resBeerOnly, err := CalculateCheckout(PricingRequest{
+		Lines:      []OrderLineInput{{ItemID: 1, Kind: "beer", Name: "世涛", UnitCents: 5800, Qty: 1, ML: 330}},
+		Now:        now,
+		Rule:       compRetail,
+		ActorRole:  ui.RoleBoss,
+		LoyaltyCfg: settings.DefaultLoyaltyConfig(),
+	})
+	if err != nil {
+		t.Fatalf("仅桶装搭配零售免单算价失败: %v", err)
+	}
+	if resBeerOnly.AmountCents != 5800 || resBeerOnly.ManualDiscountCents != 0 || resBeerOnly.DiscountLabel != "" {
+		t.Fatalf("未命中范围的 comp 不应减价或打标签: got=%+v", resBeerOnly)
+	}
+}
+
+func TestCalculateCheckoutPointsRedeemNoOvercharge(t *testing.T) {
+	cases := []struct {
+		name         string
+		redeemRate   int
+		maxPct       int
+		points       int
+		subtotal     int
+		wantPtsSpent int
+		wantPtsDisc  int
+		wantAmount   int
+	}{
+		{
+			name:         "低汇率下按封顶整分扣减不多扣积分",
+			redeemRate:   10,
+			maxPct:       50,
+			points:       100,
+			subtotal:     102,
+			wantPtsSpent: 5,
+			wantPtsDisc:  50,
+			wantAmount:   52,
+		},
+		{
+			name:         "1分抵1元但封顶不足1元不扣分",
+			redeemRate:   1,
+			maxPct:       50,
+			points:       10,
+			subtotal:     10,
+			wantPtsSpent: 0,
+			wantPtsDisc:  0,
+			wantAmount:   10,
+		},
+		{
+			name:         "高汇率仅扣精确所需积分不浪费余分",
+			redeemRate:   300,
+			maxPct:       50,
+			points:       5,
+			subtotal:     20,
+			wantPtsSpent: 3,
+			wantPtsDisc:  1,
+			wantAmount:   19,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := settings.LoyaltyConfig{
+				PointsPerYuan:    1,
+				PointsRedeemRate: tc.redeemRate,
+				PointsMaxPct:     tc.maxPct,
+			}
+			member := &MemberSnapshot{
+				ID:     1,
+				Name:   "积分会员",
+				Points: tc.points,
+				Active: true,
+			}
+			res, err := CalculateCheckout(PricingRequest{
+				Lines:      []OrderLineInput{{ItemID: 1, Kind: "retail", Name: "小食", UnitCents: tc.subtotal, Qty: 1}},
+				Member:     member,
+				UsePoints:  true,
+				ActorRole:  ui.RoleStaff,
+				LoyaltyCfg: cfg,
+			})
+			if err != nil {
+				t.Fatalf("CalculateCheckout 失败: %v", err)
+			}
+			if res.PointsSpent != tc.wantPtsSpent || res.PointsDiscountCents != tc.wantPtsDisc || res.AmountCents != tc.wantAmount {
+				t.Fatalf("积分抵现不符: got spent=%d disc=%d amount=%d, 期望 spent=%d disc=%d amount=%d",
+					res.PointsSpent, res.PointsDiscountCents, res.AmountCents,
+					tc.wantPtsSpent, tc.wantPtsDisc, tc.wantAmount)
+			}
+		})
+	}
+}
+
+func TestFreeFlowLabelAvoidsStuttering(t *testing.T) {
+	now := time.Date(2026, 6, 15, 20, 0, 0, 0, time.UTC)
+	lines := []OrderLineInput{
+		{ItemID: 1, Kind: "beer", Name: "拉格", TapNo: "1", UnitCents: 3800, Qty: 2, ML: 330},
+	}
+
+	cases := []struct {
+		ruleName  string
+		wantLabel string
+	}{
+		{ruleName: "精酿畅饮", wantLabel: "精酿畅饮记账2杯"},
+		{ruleName: "周五特惠", wantLabel: "周五特惠畅饮记账2杯"},
+	}
+	for _, tc := range cases {
+		ff := &FreeFlowSession{
+			ID:             9,
+			OrderID:        1,
+			RuleName:       tc.ruleName,
+			UnitPriceCents: 12800,
+			Headcount:      1,
+			TotalPaidCents: 12800,
+			Status:         "active",
+			StartedAt:      now.Add(-time.Hour),
+			ExpiresAt:      now.Add(4 * time.Hour),
+		}
+		res, err := CalculateCheckout(PricingRequest{
+			Lines:          lines,
+			ActiveFreeFlow: ff,
+			Now:            now,
+			ActorRole:      ui.RoleStaff,
+			LoyaltyCfg:     settings.DefaultLoyaltyConfig(),
+		})
+		if err != nil {
+			t.Fatalf("畅饮算价失败(%s): %v", tc.ruleName, err)
+		}
+		if res.DiscountLabel != tc.wantLabel {
+			t.Fatalf("畅饮标签(%s) = %q, 期望 %q", tc.ruleName, res.DiscountLabel, tc.wantLabel)
+		}
+	}
+}

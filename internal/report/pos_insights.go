@@ -47,7 +47,7 @@ func LoadPOSInsights(ctx context.Context, tx pgx.Tx, start, end time.Time) (POSI
 	err := tx.QueryRow(ctx, `
 		select coalesce(sum(amount_cents), 0)::bigint,
 		       count(distinct order_id) filter (where amount_cents > 0)::bigint,
-		       count(*)::bigint
+		       count(*) filter (where not (amount_cents = 0 and method = 'free_flow'))::bigint
 		from payments
 		where created_at >= $1 and created_at < $2`, start, end).
 		Scan(&out.Received, &out.Orders, &out.Payments)
@@ -61,6 +61,7 @@ func LoadPOSInsights(ctx context.Context, tx pgx.Tx, start, end time.Time) (POSI
 		       count(*)::bigint
 		from payments
 		where created_at >= $1 and created_at < $2
+		  and not (amount_cents = 0 and method = 'free_flow')
 		group by 1`, start, end)
 	if err != nil {
 		return out, err

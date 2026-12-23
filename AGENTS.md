@@ -28,7 +28,7 @@ platform (zero internal deps)
   - `catalog.Codec` + `CodecRegistry`：历史酒单导入导出格式（系统设置中默认使用含 `catalog.json` + 本地酒标图片的 `.zip` 压缩包 `ZIPCodec`，内部保留 CSV / JSON 编解码器）。
   - `lookup.Provider` + `lookup.Service`：酒款自动检索与详情补充（默认按序聚合 `LocalCatalogProvider` 与 `JiuheProvider`，单源超时或失败降级为 warning）。
   - `pos.PaymentGateway`（默认 `ManualGateway`）与 `pos.ReceiptPrinter`（默认 `NoopPrinter`）：POS 结账渠道确认与提交后热敏小票打印扩展点。
-- **轻量进程内事件总线与异步 Webhook**：`event.EventBus` + `event.WebhookDispatcher`（HMAC-SHA256 `X-Bar-Signature` 与带时间戳的 `X-Bar-Signature-V2` 签名、`settings.SettingsStore` 提供 URL/密钥/订阅事件、SSRF 网段封禁、5s 超时 + 1 次退避重试 + 连续失败熔断 5 次 / 30s）。领域事件（`screen.changed`、`beer.purchased`、`beer.tapped`、`keg.finished`、`order.paid`、`retail.low_stock`、`webhook.test`）**一律在数据库事务 `Commit` 之后发布**，绝不在未提交事务内发事件或做外网 I/O。
+- **轻量进程内事件总线与异步 Webhook**：`event.EventBus` + `event.WebhookDispatcher`（HMAC-SHA256 `X-Bar-Signature` 与带时间戳的 `X-Bar-Signature-V2` 签名、`settings.SettingsStore` 提供 URL/密钥/订阅事件、SSRF 网段封禁、5s 超时 + 1 次退避重试 + 连续失败熔断 5 次 / 30s）。领域事件（`screen.changed`、`beer.purchased`、`beer.tapped`、`keg.finished`、`order.paid`、`retail.low_stock`、`member.recharged`、`pass.purchased`、`pass.redeemed`、`webhook.test`）**一律在数据库事务 `Commit` 之后发布**，绝不在未提交事务内发事件或做外网 I/O。
 - **销售只在结账时记账**：`order_items` 是暂存，`pos.PayItemsWithGateway`（`internal/pos/store.go`）单事务里锁订单行 → 锁未付明细行 → 落 `keg_pours` / `retail_sales` → 调用 `PaymentGateway.Settle` → 写 `payments` → 标 `paid_at` → 结清则 `closed_at`。概览盈亏口径因此无需回补。
 - **行锁顺序固定**：酒款行 → 桶行；`orders -> order_items(ASC) -> order_free_flows -> members -> member_passes -> kegs(ASC) -> retail_items(ASC)`。加购/改量/结账共用 `lockOpenOrder` 串行。
 - **营运流水与业务同事务**：`platform.LogOperation`（`internal/platform/oplog.go`）写 `operation_events`，业务回滚流水一起没；操作人经 `platform.WithActor(ctx, username)` 透传，守卫层已塞好。
@@ -46,7 +46,7 @@ platform (zero internal deps)
 |目录|用途|
 |---|---|
 |`cmd/pourops/`|可执行程序入口（`main.go`），在仓库根目录运行 `go` 命令|
-|`internal/app/`|应用组合根（`Deps`、`NewAssets`、`NewRenderer`、`NewHandler`）及全 19 套模板/全路由冒烟测试|
+|`internal/app/`|应用组合根（`Deps`、`NewAssets`、`NewRenderer`、`NewHandler`）及全 24 套模板/全路由冒烟测试|
 |`internal/platform/`|最底层无内部依赖基建：迁移/隔离测试库、严格表单与格式化、错误处理、操作台账、CSRF 中间件|
 |`internal/event/`|进程内轻量事件总线 `EventBus`、领域事件常量与异步 HMAC-SHA256 `WebhookDispatcher`|
 |`internal/ui/`|布局 ViewModel（`Layout`、`Page`、`UserView`、`Guards`）、`AssetManifest`（将 `css/*.css` 拼为 `/static/css/admin.bundle.css`，保留 `/static/css/admin.css` 别名）与 `Renderer`|
@@ -59,7 +59,7 @@ platform (zero internal deps)
 |`internal/loyalty/`|会员档案、储值与积分台账、31 天月卡、折扣与单人畅饮规则、纯算价管线|
 |`internal/pos/`|POS 台位/加减单品/拆单结账、`PaymentGateway` 与 `ReceiptPrinter` 扩展点|
 |`internal/report/`|经营概览、销售趋势、POS 分时段实收、销售订单与营运流水只读审计|
-|`migrations/`|`0001`–`0016` 启动时自跑，`schema_migrations` 记账（`embed.go` 导出 `migrations.FS`）|
+|`migrations/`|`0001`–`0017` 启动时自跑，`schema_migrations` 记账（`embed.go` 导出 `migrations.FS`）|
 |`web/`|全站前端唯一归口：`embed.go`（导出 `TemplatesFS`、`StaticFS`）、`templates/{layouts,admin,pos,screen}/`、`static/{brand,css,js,screen,vendor}/`、`tests/`（不进 embed）|
 
 ## Development Commands
@@ -135,7 +135,7 @@ node web/tests/pos_loyalty_test.mjs
 - **单元与 DB 集成不靠 build tag**：`platform.NewTestPool(t, migrations.FS)`（`internal/platform/db.go`）读 `TEST_DATABASE_URL`，空则 `t.Skip`；每个测试建独立 schema `test_<pid>_<seq>` 并自动跑全部迁移，`t.Cleanup` drop。同一 DSN 并行跑多个 `go test` 进程安全。
 - 断言纯标准库 `testing`（无 testify）：`t.Fatalf` 中文消息带实际值；表驱动为主；`t.Setenv` 注入环境，不共享全局状态。
 - **`t.Fatal` 禁止在子 goroutine 里调**（会 panic）：并发用例先在主 goroutine 算好参数，错误走 `chan error` 汇总——`internal/pos/checkout_integration_test.go` 是模板。
-- 各领域测试位于对应 `internal/<domain>/` 包内，`internal/app/app_test.go` 负责全 19 个模板（`ui.DefaultPageFiles`）的真实渲染（含 `{{asset}}` 指纹）与全路由冒烟测试。
+- 各领域测试位于对应 `internal/<domain>/` 包内，`internal/app/app_test.go` 负责全 24 个模板（`ui.DefaultPageFiles`）的真实渲染（含 `{{asset}}` 指纹）与全路由冒烟测试。
 - 覆盖重点：结账原子性/幂等/并发/网关失败回滚、库存不足整单回滚、外单行 id 混入被忽略、开桶幂等、流水快照、2FA 重放/恢复码/封锁、迁移回滚幂等、`EventBus` + Webhook 签名与 SSRF 防护、可配置核算参数联动。
 - JS 与电视页回归：`node web/tests/keg_pricing_test.mjs`（滑块与自定义默认值）、`node web/tests/screen_test.mjs`（电视酒单、金额/时价、请求时序与 SSE 退避）、`node web/tests/beer_lookup_test.mjs`（检索表单 userEdited 保护、选择候选后中止在途请求）、`node web/tests/pos_loyalty_test.mjs`（POS 会员预览时序、月卡勾选传递、`[hidden]` 面板展开与畅饮记账文案）。
 - 验收新 UI/流程：本机起服务 + 浏览器真实操作（登录→操作→看结果），不造页面状态。

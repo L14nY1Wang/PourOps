@@ -90,7 +90,7 @@
             <td>
               {{if .ActivePass}}
                 <span class="badge bg-success">{{.ActivePass.PlanName}}</span>
-                <div class="text-muted small">今日剩 {{.ActivePass.RemainingToday}} 杯 · 至 {{.ActivePass.ExpiresText}}</div>
+                <div class="text-muted small">{{if .ActivePass.HasFreeQuota}}今日剩 {{.ActivePass.RemainingToday}} 杯{{if .ActivePass.HasDiscount}} / {{.ActivePass.DiscountText}}{{end}}{{else if .ActivePass.HasDiscount}}{{.ActivePass.DiscountText}}{{end}} · 至 {{.ActivePass.ExpiresText}}</div>
               {{else}}
                 <span class="text-muted small">未开通</span>
               {{end}}

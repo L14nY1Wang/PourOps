@@ -208,6 +208,25 @@ func (s *Service) MemberNew(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func parseOptionalID(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || id < 0 {
+		return 0, platform.UserErr("记录 ID 格式不正确")
+	}
+	return id, nil
+}
+
+func memberBackURL(id int64) string {
+	if id <= 0 {
+		return "/admin/members"
+	}
+	return fmt.Sprintf("/admin/members/%d", id)
+}
+
 func (s *Service) MemberEdit(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	d, err := GetMemberDetail(r.Context(), s.pool, id)
@@ -222,6 +241,7 @@ func (s *Service) MemberEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	tiers, err := ListTiers(r.Context(), s.pool, false)
 	if err != nil {
+		log.Printf("member edit tiers (%d): %v", id, err)
 		http.Error(w, "加载等级失败", http.StatusInternalServerError)
 		return
 	}
@@ -233,13 +253,17 @@ func (s *Service) MemberEdit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) MemberSave(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
+	id, err := parseOptionalID(r.FormValue("id"))
+	if err != nil {
+		platform.RedirectErr(w, r, "/admin/members", err.Error())
+		return
+	}
 	var tierPtr *int64
 	if tid, err := strconv.ParseInt(r.FormValue("tier_id"), 10, 64); err == nil && tid > 0 {
 		tierPtr = &tid
 	}
 	active := r.FormValue("active") == "1"
-	if id == 0 && r.FormValue("active") == "" {
+	if id == 0 && r.FormValue("active") == "" && r.FormValue("active_present") == "" {
 		active = true
 	}
 	m := Member{
@@ -278,11 +302,13 @@ func (s *Service) MemberDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	tiers, err := ListTiers(r.Context(), s.pool, true)
 	if err != nil {
+		log.Printf("member detail tiers (%d): %v", id, err)
 		http.Error(w, "加载等级失败", http.StatusInternalServerError)
 		return
 	}
 	plans, err := ListPassPlans(r.Context(), s.pool, true)
 	if err != nil {
+		log.Printf("member detail plans (%d): %v", id, err)
 		http.Error(w, "加载月卡方案失败", http.StatusInternalServerError)
 		return
 	}
@@ -299,7 +325,7 @@ func (s *Service) MemberDetail(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) MemberToggle(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	back := fmt.Sprintf("/admin/members/%d", id)
+	back := memberBackURL(id)
 	if err := ToggleMember(r.Context(), s.pool, id); err != nil {
 		redirectUserErr(w, r, back, "切换状态失败", err)
 		return
@@ -309,7 +335,7 @@ func (s *Service) MemberToggle(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) MemberRecharge(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	back := fmt.Sprintf("/admin/members/%d", id)
+	back := memberBackURL(id)
 
 	payCents, err := platform.MoneyCents(r.FormValue("pay_amount"))
 	if err != nil {
@@ -341,7 +367,7 @@ func (s *Service) MemberRecharge(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) MemberIssuePass(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	back := fmt.Sprintf("/admin/members/%d", id)
+	back := memberBackURL(id)
 	planID, _ := strconv.ParseInt(r.FormValue("plan_id"), 10, 64)
 	if planID <= 0 {
 		platform.RedirectErr(w, r, back, "请选择月卡方案")
@@ -374,7 +400,7 @@ func (s *Service) MemberIssuePass(w http.ResponseWriter, r *http.Request) {
 func (s *Service) MemberRevokePass(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	passID, _ := strconv.ParseInt(r.PathValue("passID"), 10, 64)
-	back := fmt.Sprintf("/admin/members/%d", id)
+	back := memberBackURL(id)
 	if err := RevokePass(r.Context(), s.pool, id, passID, r.FormValue("note")); err != nil {
 		redirectUserErr(w, r, back, "作废月卡失败", err)
 		return
@@ -384,7 +410,7 @@ func (s *Service) MemberRevokePass(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) MemberAdjustBalance(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	back := fmt.Sprintf("/admin/members/%d", id)
+	back := memberBackURL(id)
 	raw := strings.TrimSpace(r.FormValue("delta_amount"))
 	sign := 1
 	if strings.HasPrefix(raw, "-") {
@@ -398,7 +424,7 @@ func (s *Service) MemberAdjustBalance(w http.ResponseWriter, r *http.Request) {
 		platform.RedirectErr(w, r, back, "请输入有效的调整金额（非 0 元数）")
 		return
 	}
-	if err := AdjustMemberBalance(r.Context(), s.pool, id, sign*cents, r.FormValue("note")); err != nil {
+	if err := AdjustMemberBalanceWithIdem(r.Context(), s.pool, id, sign*cents, r.FormValue("note"), r.FormValue("idempotency_key")); err != nil {
 		redirectUserErr(w, r, back, "调整余额失败", err)
 		return
 	}
@@ -407,13 +433,17 @@ func (s *Service) MemberAdjustBalance(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) MemberAdjustPoints(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	back := fmt.Sprintf("/admin/members/%d", id)
-	deltaPtr, err := platform.ParseStrictInt(r.FormValue("delta_points"), "积分变动", -1000000, 1000000)
-	if err != nil || deltaPtr == nil || *deltaPtr == 0 {
+	back := memberBackURL(id)
+	deltaPtr, err := platform.ParseStrictInt(r.FormValue("delta_points"), "积分变动", -maxAdjustPoints, maxAdjustPoints)
+	if err != nil {
+		platform.RedirectErr(w, r, back, err.Error())
+		return
+	}
+	if deltaPtr == nil || *deltaPtr == 0 {
 		platform.RedirectErr(w, r, back, "请输入非 0 整数积分变动")
 		return
 	}
-	if err := AdjustMemberPoints(r.Context(), s.pool, id, *deltaPtr, r.FormValue("note")); err != nil {
+	if err := AdjustMemberPointsWithIdem(r.Context(), s.pool, id, *deltaPtr, r.FormValue("note"), r.FormValue("idempotency_key")); err != nil {
 		redirectUserErr(w, r, back, "调整积分失败", err)
 		return
 	}
@@ -430,16 +460,19 @@ func (s *Service) Passes(w http.ResponseWriter, r *http.Request) {
 	}
 	plans, err := ListPassPlans(ctx, s.pool, false)
 	if err != nil {
+		log.Printf("passes list plans: %v", err)
 		http.Error(w, "加载月卡方案失败", http.StatusInternalServerError)
 		return
 	}
 	passes, err := ListPassesOverview(ctx, s.pool, status)
 	if err != nil {
+		log.Printf("passes list overview: %v", err)
 		http.Error(w, "加载持卡名单失败", http.StatusInternalServerError)
 		return
 	}
 	usages, err := ListRecentPassUsages(ctx, s.pool, 30)
 	if err != nil {
+		log.Printf("passes list usages: %v", err)
 		http.Error(w, "加载核销记录失败", http.StatusInternalServerError)
 		return
 	}
@@ -453,7 +486,11 @@ func (s *Service) Passes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) PassPlanSave(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
+	id, err := parseOptionalID(r.FormValue("id"))
+	if err != nil {
+		platform.RedirectErr(w, r, "/admin/passes", err.Error())
+		return
+	}
 	priceCents, err := platform.MoneyCents(r.FormValue("price"))
 	if err != nil {
 		platform.RedirectErr(w, r, "/admin/passes", "月卡售价格式不正确："+err.Error())
@@ -500,10 +537,17 @@ func (s *Service) PassPlanSave(w http.ResponseWriter, r *http.Request) {
 		platform.RedirectErr(w, r, "/admin/passes", "单杯封顶金额格式不正确")
 		return
 	}
-	bps, err := ParseDiscountFoldBPS(r.FormValue("discount_fold"), "包月折率", 100, 10000)
-	if err != nil {
-		platform.RedirectErr(w, r, "/admin/passes", err.Error())
-		return
+	benefitType := strings.TrimSpace(r.FormValue("benefit_type"))
+	if benefitType == "" {
+		benefitType = "free_quota"
+	}
+	bps := 10000
+	if benefitType != "free_quota" {
+		bps, err = ParseDiscountFoldBPS(r.FormValue("discount_fold"), "包月折率", 100, 10000)
+		if err != nil {
+			platform.RedirectErr(w, r, "/admin/passes", err.Error())
+			return
+		}
 	}
 	sortOrder, err := platform.ParseSortOrder(r.FormValue("sort_order"))
 	if err != nil {
@@ -511,7 +555,7 @@ func (s *Service) PassPlanSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	active := r.FormValue("active") == "1"
-	if id == 0 && r.FormValue("active") == "" {
+	if id == 0 && r.FormValue("active") == "" && r.FormValue("active_present") == "" {
 		active = true
 	}
 
@@ -521,7 +565,7 @@ func (s *Service) PassPlanSave(w http.ResponseWriter, r *http.Request) {
 		PriceCents:   priceCents,
 		DurationDays: days,
 		Scope:        r.FormValue("scope"),
-		BenefitType:  r.FormValue("benefit_type"),
+		BenefitType:  benefitType,
 		DailyLimit:   daily,
 		TotalLimit:   total,
 		MaxML:        maxML,
@@ -554,11 +598,13 @@ func (s *Service) Discounts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rules, err := ListDiscountRules(ctx, s.pool, false)
 	if err != nil {
+		log.Printf("discounts list rules: %v", err)
 		http.Error(w, "加载折扣规则失败", http.StatusInternalServerError)
 		return
 	}
 	tiers, err := ListTiers(ctx, s.pool, false)
 	if err != nil {
+		log.Printf("discounts list tiers: %v", err)
 		http.Error(w, "加载会员等级失败", http.StatusInternalServerError)
 		return
 	}
@@ -571,11 +617,22 @@ func (s *Service) Discounts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) DiscountRuleSave(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
-	bps, err := ParseDiscountFoldBPS(r.FormValue("discount_fold"), "折扣折率", 100, 10000)
+	id, err := parseOptionalID(r.FormValue("id"))
 	if err != nil {
 		platform.RedirectErr(w, r, "/admin/discounts", err.Error())
 		return
+	}
+	kind := strings.TrimSpace(r.FormValue("kind"))
+	bps := 10000
+	switch kind {
+	case "percent":
+		bps, err = ParseDiscountFoldBPS(r.FormValue("discount_fold"), "折扣折率", 100, 10000)
+		if err != nil {
+			platform.RedirectErr(w, r, "/admin/discounts", err.Error())
+			return
+		}
+	case "comp":
+		bps = 0
 	}
 	fixedCents, err := platform.MoneyCents(r.FormValue("fixed_amount"))
 	if err != nil {
@@ -606,14 +663,14 @@ func (s *Service) DiscountRuleSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	active := r.FormValue("active") == "1"
-	if id == 0 && r.FormValue("active") == "" {
+	if id == 0 && r.FormValue("active") == "" && r.FormValue("active_present") == "" {
 		active = true
 	}
 
 	_, err = SaveDiscountRule(r.Context(), s.pool, DiscountRule{
 		ID:              id,
 		Name:            r.FormValue("name"),
-		Kind:            r.FormValue("kind"),
+		Kind:            kind,
 		DiscountBPS:     bps,
 		FixedCents:      fixedCents,
 		RoundUnitCents:  roundUnit,
@@ -652,7 +709,11 @@ func (s *Service) DiscountRuleDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) TierSave(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
+	id, err := parseOptionalID(r.FormValue("id"))
+	if err != nil {
+		platform.RedirectErr(w, r, "/admin/discounts", err.Error())
+		return
+	}
 	minSpent, err := platform.MoneyCents(r.FormValue("min_spent"))
 	if err != nil {
 		platform.RedirectErr(w, r, "/admin/discounts", "升级门槛金额格式不正确")
@@ -678,7 +739,7 @@ func (s *Service) TierSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	active := r.FormValue("active") == "1"
-	if id == 0 && r.FormValue("active") == "" {
+	if id == 0 && r.FormValue("active") == "" && r.FormValue("active_present") == "" {
 		active = true
 	}
 
@@ -743,30 +804,32 @@ func (s *Service) LoyaltyConfigSave(w http.ResponseWriter, r *http.Request) {
 
 	pays := r.Form["preset_pay"]
 	bonuses := r.Form["preset_bonus"]
-	if len(pays) > 0 {
+	if len(pays) > 0 || r.FormValue("presets_present") == "1" {
 		presets := make([]settings.RechargePreset, 0, len(pays))
 		for i, rawPay := range pays {
 			if strings.TrimSpace(rawPay) == "" {
 				continue
 			}
 			pc, perr := platform.MoneyCents(rawPay)
-			if perr != nil || pc <= 0 {
-				platform.RedirectErr(w, r, "/admin/discounts", "快捷充值档位的实充金额必须大于 0")
+			if perr != nil || pc <= 0 || pc > maxMoneyCents {
+				platform.RedirectErr(w, r, "/admin/discounts", "快捷充值档位的实充金额需在 ¥0.01 到 ¥100,000 之间")
 				return
 			}
 			var bc int
 			if i < len(bonuses) && strings.TrimSpace(bonuses[i]) != "" {
 				bc, perr = platform.MoneyCents(bonuses[i])
-				if perr != nil {
-					platform.RedirectErr(w, r, "/admin/discounts", "快捷充值档位的赠金格式不正确")
+				if perr != nil || bc > maxMoneyCents {
+					platform.RedirectErr(w, r, "/admin/discounts", "快捷充值档位的赠金需在 0 到 ¥100,000 之间")
 					return
 				}
 			}
 			presets = append(presets, settings.RechargePreset{PayCents: pc, BonusCents: bc})
 		}
-		if len(presets) > 0 {
-			cfg.RechargePresets = presets
+		if len(presets) > settings.MaxRechargePresetCount {
+			platform.RedirectErr(w, r, "/admin/discounts", fmt.Sprintf("快捷充值档位最多设置 %d 个", settings.MaxRechargePresetCount))
+			return
 		}
+		cfg.RechargePresets = presets
 	}
 
 	if _, err := s.settings.SaveLoyalty(r.Context(), cfg); err != nil {

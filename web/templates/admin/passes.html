@@ -113,6 +113,7 @@
           <input class="form-control" id="pl-note" name="note" type="text" maxlength="200" placeholder="如：31天内按营业日每天免费喝1杯">
         </div>
         <div class="editor-field editor-checkbox">
+          <input type="hidden" name="active_present" value="1">
           <label class="label" for="pl-active"><input class="form-check-input" type="checkbox" id="pl-active" name="active" value="1" checked> 启用方案</label>
         </div>
       </div>
@@ -143,7 +144,7 @@
           <tr>
             <td><a href="/admin/members/{{.Pass.MemberID}}"><strong>{{.MemberName}}</strong></a> <span class="text-muted small mono-num">{{.MemberPhone}}</span></td>
             <td>{{.Pass.PlanName}}</td>
-            <td>{{.Pass.PriceText}} <small class="text-muted">({{.Pass.PayMethod}})</small></td>
+            <td>{{.Pass.PriceText}} <small class="text-muted">({{.Pass.PayMethodText}})</small></td>
             <td class="num mono-num">{{.Pass.UsedToday}} / {{.Pass.UsedTotal}} 杯</td>
             <td class="small mono-num">{{.Pass.StartsText}} ~ {{.Pass.ExpiresText}}</td>
             <td><span class="badge {{.Pass.StatusBadgeClass}}">{{.Pass.StatusLabel}}</span></td>
@@ -191,24 +192,26 @@
   const f = document.getElementById('plan-form');
   if (!f) return;
   const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  const titleEl = document.getElementById('plan-form-title');
   document.querySelectorAll('[data-edit-plan]').forEach(btn => {
     btn.addEventListener('click', () => {
       setVal('plan-id', btn.dataset.editPlan);
       setVal('pl-name', btn.dataset.name);
-      setVal('pl-price', btn.dataset.price);
+      setVal('pl-price', btn.dataset.price || '0');
       setVal('pl-days', btn.dataset.days);
       setVal('pl-scope', btn.dataset.scope);
       setVal('pl-benefit', btn.dataset.benefit);
       setVal('pl-daily', btn.dataset.daily);
       setVal('pl-total', btn.dataset.total);
       setVal('pl-maxml', btn.dataset.maxml);
-      setVal('pl-maxunit', btn.dataset.maxunit);
+      setVal('pl-maxunit', btn.dataset.maxunit || '0');
       setVal('pl-capmode', btn.dataset.capmode);
       setVal('pl-fold', btn.dataset.fold);
       setVal('pl-sort', btn.dataset.sort);
       setVal('pl-note', btn.dataset.note);
       const act = document.getElementById('pl-active');
       if (act) act.checked = btn.dataset.active === '1';
+      if (titleEl) titleEl.textContent = '编辑月卡方案 · ' + (btn.dataset.name || '');
       f.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     });
   });
@@ -217,6 +220,7 @@
     resetBtn.addEventListener('click', () => {
       f.reset();
       setVal('plan-id', '0');
+      if (titleEl) titleEl.textContent = '新增 / 编辑月卡方案';
     });
   }
 })();

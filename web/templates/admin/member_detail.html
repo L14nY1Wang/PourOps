@@ -145,7 +145,7 @@
           <tr>
             <td><strong>{{.PlanName}}</strong></td>
             <td class="text-muted small">{{.ScopeText}} · {{.BenefitTypeText}}{{if .HasFreeQuota}} · 日限{{.DailyLimit}}杯{{if gt .TotalLimit 0}}/共{{.TotalLimit}}杯{{end}}{{end}}{{if .HasDiscount}} · {{.DiscountText}}{{end}}</td>
-            <td>{{.PriceText}} <small class="text-muted">({{.PayMethod}})</small></td>
+            <td>{{.PriceText}} <small class="text-muted">({{.PayMethodText}})</small></td>
             <td class="num mono-num">{{.UsedToday}} / {{.UsedTotal}} 杯</td>
             <td class="small mono-num">{{.StartsText}} 至 {{.ExpiresText}}</td>
             <td><span class="badge {{.StatusBadgeClass}}">{{.StatusLabel}}</span></td>
@@ -173,6 +173,7 @@
     <div class="row g-3">
       <div class="col-md-6">
         <form class="d-flex flex-wrap gap-2 align-items-end" method="post" action="/admin/members/{{.Member.ID}}/adjust-balance">
+          <input type="hidden" name="idempotency_key" value="{{$.Token}}-ab">
           <div>
             <label class="form-label small mb-1" for="adj-bal">余额变动（元，如 +50 或 -20）</label>
             <input class="form-control" id="adj-bal" name="delta_amount" type="text" required placeholder="-20">
@@ -186,6 +187,7 @@
       </div>
       <div class="col-md-6">
         <form class="d-flex flex-wrap gap-2 align-items-end" method="post" action="/admin/members/{{.Member.ID}}/adjust-points">
+          <input type="hidden" name="idempotency_key" value="{{$.Token}}-ap">
           <div>
             <label class="form-label small mb-1" for="adj-pts">积分变动（整数，如 100 或 -50）</label>
             <input class="form-control" id="adj-pts" name="delta_points" type="number" required placeholder="100">

@@ -17,6 +17,8 @@ type LoyaltyInsights struct {
 	PassCupsRedeemed      int64
 	PassSavedCents        int64
 	BalanceConsumedCents  int64
+	BalancePassBuyCents   int64
+	BalanceAdjustCents    int64
 	ExternalReceivedCents int64
 	RechargeCashCents     int64
 	RechargeBonusCents    int64
@@ -31,25 +33,31 @@ func (l LoyaltyInsights) TotalCashInflowCents() int64 {
 	return l.ExternalReceivedCents + l.RechargeCashCents + l.PassSalesCashCents
 }
 
-func (l LoyaltyInsights) DiscountTotalText() string { return platform.PriceText(int(l.DiscountTotal)) }
+func (l LoyaltyInsights) DiscountTotalText() string { return platform.MoneyText64(l.DiscountTotal) }
 func (l LoyaltyInsights) FreeFlowRevenueText() string {
-	return platform.PriceText(int(l.FreeFlowRevenueCents))
+	return platform.MoneyText64(l.FreeFlowRevenueCents)
 }
-func (l LoyaltyInsights) PassSavedText() string { return platform.PriceText(int(l.PassSavedCents)) }
+func (l LoyaltyInsights) PassSavedText() string { return platform.MoneyText64(l.PassSavedCents) }
 func (l LoyaltyInsights) BalanceConsumedText() string {
-	return platform.PriceText(int(l.BalanceConsumedCents))
+	return platform.MoneyText64(l.BalanceConsumedCents)
+}
+func (l LoyaltyInsights) BalanceAdjustText() string {
+	if l.BalanceAdjustCents > 0 {
+		return "+" + platform.MoneyText64(l.BalanceAdjustCents)
+	}
+	return platform.MoneyText64(l.BalanceAdjustCents)
 }
 func (l LoyaltyInsights) ExternalReceivedText() string {
-	return platform.PriceText(int(l.ExternalReceivedCents))
+	return platform.MoneyText64(l.ExternalReceivedCents)
 }
 func (l LoyaltyInsights) RechargeCashText() string {
-	return platform.PriceText(int(l.RechargeCashCents))
+	return platform.MoneyText64(l.RechargeCashCents)
 }
 func (l LoyaltyInsights) RechargeBonusText() string {
-	return platform.PriceText(int(l.RechargeBonusCents))
+	return platform.MoneyText64(l.RechargeBonusCents)
 }
 func (l LoyaltyInsights) PassSalesCashText() string {
-	return platform.PriceText(int(l.PassSalesCashCents))
+	return platform.MoneyText64(l.PassSalesCashCents)
 }
 func (l LoyaltyInsights) TotalCashInflowText() string {
 	return platform.MoneyText64(l.TotalCashInflowCents())
@@ -92,12 +100,15 @@ func LoadLoyaltyInsights(ctx context.Context, tx pgx.Tx, start, end, now time.Ti
 
 	if err := tx.QueryRow(ctx, `
 		select coalesce(sum(delta_cents) filter (where kind = 'recharge'), 0)::bigint,
-		       coalesce(sum(delta_cents) filter (where kind = 'recharge_bonus'), 0)::bigint
+		       coalesce(sum(delta_cents) filter (where kind = 'recharge_bonus'), 0)::bigint,
+		       coalesce(sum(-delta_cents) filter (where kind = 'pass_buy'), 0)::bigint,
+		       coalesce(sum(delta_cents) filter (where kind in ('adjust', 'refund')), 0)::bigint
 		from member_balance_txns
 		where created_at >= $1 and created_at < $2`, start, end).
-		Scan(&out.RechargeCashCents, &out.RechargeBonusCents); err != nil {
+		Scan(&out.RechargeCashCents, &out.RechargeBonusCents, &out.BalancePassBuyCents, &out.BalanceAdjustCents); err != nil {
 		return out, err
 	}
+	out.BalanceConsumedCents += out.BalancePassBuyCents
 
 	if err := tx.QueryRow(ctx, `
 		select coalesce(sum(price_cents), 0)::bigint
@@ -111,7 +122,9 @@ func LoadLoyaltyInsights(ctx context.Context, tx pgx.Tx, start, end, now time.Ti
 		select count(*)::bigint,
 		       count(*) filter (where active)::bigint,
 		       coalesce(sum(balance_cents), 0)::bigint,
-		       (select count(*)::bigint from member_passes where status='active' and starts_at <= $1 and expires_at > $1)
+		       (select count(*)::bigint from member_passes
+		        where status='active' and starts_at <= $1 and expires_at > $1
+		          and not (benefit_type = 'free_quota' and total_limit > 0 and used_total >= total_limit))
 		from members`, now).
 		Scan(&out.TotalMembers, &out.ActiveMembers, &out.TotalBalanceLiability, &out.ActivePasses); err != nil {
 		return out, err

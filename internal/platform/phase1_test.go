@@ -32,8 +32,8 @@ func TestMigrateExactCountAndChecksumVerification(t *testing.T) {
 			wantCount++
 		}
 	}
-	if wantCount != 16 || wantName == "" {
-		t.Fatalf("expected 16 sql migrations, got %d", wantCount)
+	if wantCount != 17 || wantName == "" {
+		t.Fatalf("expected 17 sql migrations, got %d", wantCount)
 	}
 
 	var gotCount int

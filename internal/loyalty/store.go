@@ -18,7 +18,35 @@ import (
 	"pourops/internal/platform"
 )
 
-const maxMoneyCents = 10_000_000 // 单笔/单规则金额上限 ¥100,000，防止极端输入溢出 int32 列
+const (
+	maxMoneyCents     = 10_000_000 // 单笔/单规则金额上限 ¥100,000，防止极端输入溢出 int32 列
+	maxAdjustPoints   = 1_000_000
+	maxLoyaltyNoteLen = 300
+)
+
+// NormalizeIdempotencyKey 清理并按 UTF-8 字符边界安全截断幂等键至 <= 128 字节，避免截断多字节字符触发 PG 22021。
+func NormalizeIdempotencyKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) <= 128 {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > 128 {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
+}
+
+func validateLoyaltyNote(raw string) (string, error) {
+	note := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(note) > maxLoyaltyNoteLen {
+		return "", platform.UserErr("备注最多 300 字")
+	}
+	return note, nil
+}
 
 // ---------- 会员等级 ----------
 
@@ -77,8 +105,8 @@ func SaveTier(ctx context.Context, pool *pgxpool.Pool, t Tier) (int64, error) {
 	if utf8.RuneCountInString(t.Name) > 40 {
 		return 0, platform.UserErr("等级名称最多 40 字")
 	}
-	if t.MinSpentCents < 0 {
-		return 0, platform.UserErr("升级累计消费门槛不能为负")
+	if t.MinSpentCents < 0 || t.MinSpentCents > math.MaxInt32 {
+		return 0, platform.UserErr("升级累计消费门槛超出合理范围")
 	}
 	if t.DiscountBPS < 100 || t.DiscountBPS > 10000 {
 		return 0, platform.UserErr("会员折率需在 0.1 折到无折扣(10000)之间")
@@ -276,14 +304,35 @@ func ToggleDiscountRule(ctx context.Context, pool *pgxpool.Pool, id int64) error
 }
 
 func DeleteDiscountRule(ctx context.Context, pool *pgxpool.Pool, id int64) error {
-	ct, err := pool.Exec(ctx, `delete from discount_rules where id=$1`, id)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `select exists(select 1 from discount_rules where id=$1)`, id).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return platform.UserErr("找不到这个折扣规则")
+	}
+	var referenced bool
+	if err := tx.QueryRow(ctx, `select exists(select 1 from payments where discount_rule_id=$1)
+		or exists(select 1 from order_free_flows where discount_rule_id=$1)`, id).Scan(&referenced); err != nil {
+		return err
+	}
+	if referenced {
+		return platform.UserErr("该折扣规则已被历史订单或畅饮记录引用，不能删除，请改为停用")
+	}
+	ct, err := tx.Exec(ctx, `delete from discount_rules where id=$1`, id)
 	if err != nil {
 		return err
 	}
 	if ct.RowsAffected() == 0 {
 		return platform.UserErr("找不到这个折扣规则")
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 // LoadOrderActiveFreeFlow 读取某台位订单当前有效畅饮会话及已记账杯数；forUpdate=true 时仅锁 order_free_flows 行后再汇总已记账数据。
@@ -436,6 +485,9 @@ func SavePassPlan(ctx context.Context, pool *pgxpool.Pool, p PassPlan) (int64, e
 	if utf8.RuneCountInString(p.Name) > 80 {
 		return 0, platform.UserErr("月卡名称最多 80 字")
 	}
+	if utf8.RuneCountInString(p.Note) > maxLoyaltyNoteLen {
+		return 0, platform.UserErr("备注最多 300 字")
+	}
 	if p.PriceCents < 0 || p.PriceCents > maxMoneyCents {
 		return 0, platform.UserErr("月卡售价需在 0 到 ¥100,000 之间")
 	}
@@ -531,7 +583,7 @@ type Member struct {
 
 func (m Member) BalanceText() string       { return platform.PriceText(m.BalanceCents) }
 func (m Member) PrincipalText() string     { return platform.PriceText(m.PrincipalBalanceCents) }
-func (m Member) LifetimeSpentText() string { return platform.PriceText(int(m.LifetimeSpentCents)) }
+func (m Member) LifetimeSpentText() string { return platform.MoneyText64(m.LifetimeSpentCents) }
 func (m Member) CreatedText() string       { return platform.DateTimeText(&m.CreatedAt) }
 func (m Member) TierIDVal() int64 {
 	if m.TierID == nil {
@@ -729,6 +781,7 @@ func loadActivePassForMember(ctx context.Context, q platform.Querier, memberID i
 		       starts_at, expires_at, used_total, status, actor, note, created_at
 		from member_passes
 		where member_id=$1 and status='active' and starts_at <= $2 and expires_at > $2
+		  and not (benefit_type = 'free_quota' and total_limit > 0 and used_total >= total_limit)
 		order by expires_at asc, id asc
 		limit 1`+lockClause, memberID, now).
 		Scan(&p.ID, &p.MemberID, &p.PlanID, &p.PlanName, &p.Scope, &p.BenefitType, &p.DailyLimit, &p.TotalLimit,
@@ -855,7 +908,9 @@ func MemberSummaryStats(ctx context.Context, pool *pgxpool.Pool) (MemberSummary,
 		       count(*) filter (where active)::int,
 		       coalesce(sum(balance_cents), 0)::bigint,
 		       coalesce(sum(points), 0)::bigint,
-		       (select count(*)::int from member_passes where status='active' and starts_at <= $1 and expires_at > $1)
+		       (select count(*)::int from member_passes
+		        where status='active' and starts_at <= $1 and expires_at > $1
+		          and not (benefit_type = 'free_quota' and total_limit > 0 and used_total >= total_limit))
 		from members`, now).
 		Scan(&s.TotalCount, &s.ActiveCount, &s.TotalBalanceCents, &s.TotalPoints, &s.ActivePassCount)
 	return s, err
@@ -867,7 +922,8 @@ func ListMembers(ctx context.Context, pool *pgxpool.Pool, q string, tierID int64
 	bizDay := platform.BusinessDayKey(now)
 	rows, err := pool.Query(ctx, `
 		select m.id, m.member_no, m.name, m.phone, m.tier_id,
-		       coalesce(t.name, '默认等级'), coalesce(t.discount_bps, 10000),
+		       case when t.id is not null and not t.active then t.name || '（已停用）' else coalesce(t.name, '默认等级') end,
+		       case when t.active then t.discount_bps else 10000 end,
 		       m.balance_cents, m.principal_balance_cents, m.points,
 		       m.lifetime_spent_cents, m.lifetime_orders, m.birthday, m.note, m.active,
 		       m.created_at, m.updated_at,
@@ -883,6 +939,7 @@ func ListMembers(ctx context.Context, pool *pgxpool.Pool, q string, tierID int64
 			       coalesce((select sum(u.cups)::int from member_pass_usages u where u.member_pass_id = mp.id and u.business_day = $4), 0) as used_today
 			from member_passes mp
 			where mp.member_id = m.id and mp.status='active' and mp.starts_at <= $3 and mp.expires_at > $3
+			  and not (mp.benefit_type = 'free_quota' and mp.total_limit > 0 and mp.used_total >= mp.total_limit)
 			order by mp.expires_at asc, mp.id asc
 			limit 1
 		) ap on true
@@ -979,6 +1036,7 @@ func SearchMembers(ctx context.Context, pool *pgxpool.Pool, q string, limit int)
 			       coalesce((select sum(u.cups)::int from member_pass_usages u where u.member_pass_id = mp.id and u.business_day = $3), 0) as used_today
 			from member_passes mp
 			where mp.member_id = m.id and mp.status='active' and mp.starts_at <= $2 and mp.expires_at > $2
+			  and not (mp.benefit_type = 'free_quota' and mp.total_limit > 0 and mp.used_total >= mp.total_limit)
 			order by mp.expires_at asc, mp.id asc
 			limit 1
 		) ap on true
@@ -1035,7 +1093,8 @@ func GetMemberDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (MemberD
 	bizDay := platform.BusinessDayKey(now)
 	err := pool.QueryRow(ctx, `
 		select m.id, m.member_no, m.name, m.phone, m.tier_id,
-		       coalesce(t.name, '默认等级'), coalesce(t.discount_bps, 10000),
+		       case when t.id is not null and not t.active then t.name || '（已停用）' else coalesce(t.name, '默认等级') end,
+		       case when t.active then t.discount_bps else 10000 end,
 		       m.balance_cents, m.principal_balance_cents, m.points,
 		       m.lifetime_spent_cents, m.lifetime_orders, m.birthday, m.note, m.active,
 		       m.created_at, m.updated_at
@@ -1058,7 +1117,8 @@ func GetMemberDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (MemberD
 		       coalesce((select sum(u.cups)::int from member_pass_usages u where u.member_pass_id = mp.id and u.business_day = $2), 0)
 		from member_passes mp
 		where mp.member_id=$1
-		order by (mp.status='active' and mp.expires_at > $3) desc, mp.starts_at desc, mp.id desc
+		order by (mp.status='active' and mp.expires_at > $3 and not (mp.benefit_type='free_quota' and mp.total_limit > 0 and mp.used_total >= mp.total_limit)) desc,
+		         mp.expires_at asc, mp.id asc
 		limit 50`, id, bizDay, now)
 	if err != nil {
 		return d, err
@@ -1072,7 +1132,7 @@ func GetMemberDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (MemberD
 			prows.Close()
 			return d, err
 		}
-		if d.Member.ActivePass == nil && p.IsActiveAt(now) {
+		if d.Member.ActivePass == nil && p.IsActiveAt(now) && !p.IsExhaustedFreeQuota() {
 			cp := p
 			d.Member.ActivePass = &cp
 		}
@@ -1148,17 +1208,12 @@ func GetMemberDetail(ctx context.Context, pool *pgxpool.Pool, id int64) (MemberD
 }
 
 // SaveMember 新建或编辑会员档案；新建未指定等级时自动归入门槛最低的启用等级，未填卡号则自动生成 M000001。
-func SaveMember(ctx context.Context, pool *pgxpool.Pool, m Member) (int64, error) {
+// SaveMemberTx 在已有事务中新建或编辑会员档案，供 SaveMember 与 POS 原子建档开卡复用。
+func SaveMemberTx(ctx context.Context, tx pgx.Tx, m Member) (int64, error) {
 	name, phone, no, bd, note, err := validateMemberFields(m.Name, m.Phone, m.MemberNo, m.Birthday, m.Note)
 	if err != nil {
 		return 0, err
 	}
-
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
 
 	var tierID *int64
 	if m.TierID != nil && *m.TierID > 0 {
@@ -1197,15 +1252,31 @@ func SaveMember(ctx context.Context, pool *pgxpool.Pool, m Member) (int64, error
 			return 0, err
 		}
 		if no == "" {
-			autoNo := fmt.Sprintf("M%06d", id)
-			if _, err := tx.Exec(ctx, `update members set member_no=$2 where id=$1`, id, autoNo); err != nil {
-				return 0, err
+			for attempt := 0; attempt < 20; attempt++ {
+				autoNo := fmt.Sprintf("M%06d", id)
+				if attempt > 0 {
+					autoNo = fmt.Sprintf("M%06d-%d", id, attempt)
+				}
+				sp, spErr := tx.Begin(ctx)
+				if spErr != nil {
+					return 0, spErr
+				}
+				_, uerr := sp.Exec(ctx, `update members set member_no=$2 where id=$1`, id, autoNo)
+				if uerr == nil {
+					if cerr := sp.Commit(ctx); cerr != nil {
+						return 0, cerr
+					}
+					break
+				}
+				_ = sp.Rollback(ctx)
+				var pgErr *pgconn.PgError
+				if errors.As(uerr, &pgErr) && pgErr.Code == "23505" && attempt < 19 {
+					continue
+				}
+				return 0, uerr
 			}
 		}
 		if err := platform.LogOperation(ctx, tx, platform.OpMemberCreate, platform.MemberSubject(name, phone), "新建会员档案"); err != nil {
-			return 0, err
-		}
-		if err := tx.Commit(ctx); err != nil {
 			return 0, err
 		}
 		return id, nil
@@ -1229,10 +1300,23 @@ func SaveMember(ctx context.Context, pool *pgxpool.Pool, m Member) (int64, error
 	if ct.RowsAffected() == 0 {
 		return 0, platform.UserErr("找不到这个会员")
 	}
+	return m.ID, nil
+}
+
+func SaveMember(ctx context.Context, pool *pgxpool.Pool, m Member) (int64, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	id, err := SaveMemberTx(ctx, tx, m)
+	if err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
-	return m.ID, nil
+	return id, nil
 }
 
 func QuickCreateMember(ctx context.Context, pool *pgxpool.Pool, name, phone string) (int64, error) {
@@ -1261,8 +1345,8 @@ type RechargeResult struct {
 	Replayed          bool
 }
 
-// RechargeMember 会员储值充值（本金 + 可选赠金），支持幂等键并同事务记营运流水。
-func RechargeMember(ctx context.Context, pool *pgxpool.Pool, memberID int64, payCents, bonusCents int, payMethod, note, idemKey string) (RechargeResult, error) {
+// RechargeMemberTx 在已有事务中执行会员储值充值（本金 + 可选赠金），支持幂等键并同事务记营运流水。
+func RechargeMemberTx(ctx context.Context, tx pgx.Tx, memberID int64, payCents, bonusCents int, payMethod, note, idemKey string) (RechargeResult, error) {
 	if payCents <= 0 || payCents > maxMoneyCents {
 		return RechargeResult{}, platform.UserErr("充值实收金额需在 ¥0.01 到 ¥100,000 之间")
 	}
@@ -1273,17 +1357,11 @@ func RechargeMember(ctx context.Context, pool *pgxpool.Pool, memberID int64, pay
 	if method == "balance" {
 		return RechargeResult{}, platform.UserErr("储值充值不能用储值余额支付")
 	}
-	note = strings.TrimSpace(note)
-	idemKey = strings.TrimSpace(idemKey)
-	if len(idemKey) > 128 {
-		idemKey = idemKey[:128]
-	}
-
-	tx, err := pool.Begin(ctx)
+	note, err := validateLoyaltyNote(note)
 	if err != nil {
 		return RechargeResult{}, err
 	}
-	defer tx.Rollback(ctx)
+	idemKey = NormalizeIdempotencyKey(idemKey)
 
 	var name, phone string
 	var balance, principal int
@@ -1296,18 +1374,15 @@ func RechargeMember(ctx context.Context, pool *pgxpool.Pool, memberID int64, pay
 	if err != nil {
 		return RechargeResult{}, err
 	}
-	if !active {
-		return RechargeResult{}, platform.UserErr("该会员已停用，无法充值")
-	}
 
 	if idemKey != "" {
-		var prevBal int
 		var prevDelta int
-		err := tx.QueryRow(ctx, `select delta_cents, balance_after_cents from member_balance_txns
-			where member_id=$1 and idempotency_key=$2`, memberID, idemKey).Scan(&prevDelta, &prevBal)
+		var prevMethod string
+		err := tx.QueryRow(ctx, `select delta_cents, pay_method from member_balance_txns
+			where member_id=$1 and idempotency_key=$2`, memberID, idemKey).Scan(&prevDelta, &prevMethod)
 		if err == nil {
-			if err := tx.Commit(ctx); err != nil {
-				return RechargeResult{}, err
+			if prevMethod == "" {
+				prevMethod = method
 			}
 			return RechargeResult{
 				MemberID:          memberID,
@@ -1315,13 +1390,16 @@ func RechargeMember(ctx context.Context, pool *pgxpool.Pool, memberID int64, pay
 				MemberPhone:       phone,
 				PayCents:          prevDelta,
 				BalanceAfterCents: balance,
-				PayMethod:         method,
+				PayMethod:         prevMethod,
 				Replayed:          true,
 			}, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return RechargeResult{}, err
 		}
+	}
+	if !active {
+		return RechargeResult{}, platform.UserErr("该会员已停用，无法充值")
 	}
 
 	actor := platform.OperationActor(ctx)
@@ -1365,9 +1443,6 @@ func RechargeMember(ctx context.Context, pool *pgxpool.Pool, memberID int64, pay
 	if err := platform.LogOperation(ctx, tx, platform.OpMemberRecharge, platform.MemberSubject(name, phone), detail); err != nil {
 		return RechargeResult{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return RechargeResult{}, err
-	}
 	return RechargeResult{
 		MemberID:          memberID,
 		MemberName:        name,
@@ -1379,18 +1454,44 @@ func RechargeMember(ctx context.Context, pool *pgxpool.Pool, memberID int64, pay
 	}, nil
 }
 
+// RechargeMember 会员储值充值（本金 + 可选赠金），支持幂等键并同事务记营运流水。
+func RechargeMember(ctx context.Context, pool *pgxpool.Pool, memberID int64, payCents, bonusCents int, payMethod, note, idemKey string) (RechargeResult, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return RechargeResult{}, err
+	}
+	defer tx.Rollback(ctx)
+	res, err := RechargeMemberTx(ctx, tx, memberID, payCents, bonusCents, payMethod, note, idemKey)
+	if err != nil {
+		return RechargeResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RechargeResult{}, err
+	}
+	return res, nil
+}
+
 // AdjustMemberBalance 人工调账储值余额（正增负减，禁止减成负数），写不可变台账与营运流水。
 func AdjustMemberBalance(ctx context.Context, pool *pgxpool.Pool, memberID int64, deltaCents int, note string) error {
+	return AdjustMemberBalanceWithIdem(ctx, pool, memberID, deltaCents, note, "")
+}
+
+// AdjustMemberBalanceWithIdem 支持幂等键的人工余额调账，防止重复提交双重调账。
+func AdjustMemberBalanceWithIdem(ctx context.Context, pool *pgxpool.Pool, memberID int64, deltaCents int, note, idemKey string) error {
 	if deltaCents == 0 {
 		return platform.UserErr("调账金额不能为 0")
 	}
 	if deltaCents > maxMoneyCents || deltaCents < -maxMoneyCents {
 		return platform.UserErr("单次调账金额不能超过 ¥100,000")
 	}
-	note = strings.TrimSpace(note)
+	note, err := validateLoyaltyNote(note)
+	if err != nil {
+		return err
+	}
 	if note == "" {
 		return platform.UserErr("人工调整余额必须填写原因备注")
 	}
+	idemKey = NormalizeIdempotencyKey(idemKey)
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -1408,6 +1509,16 @@ func AdjustMemberBalance(ctx context.Context, pool *pgxpool.Pool, memberID int64
 	if err != nil {
 		return err
 	}
+	if idemKey != "" {
+		var exists bool
+		if err := tx.QueryRow(ctx, `select exists(select 1 from member_balance_txns where member_id=$1 and idempotency_key=$2)`,
+			memberID, idemKey).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return tx.Commit(ctx)
+		}
+	}
 	if int64(bal)+int64(deltaCents) > math.MaxInt32 {
 		return platform.UserErr("调整后余额超出系统上限")
 	}
@@ -1421,14 +1532,18 @@ func AdjustMemberBalance(ctx context.Context, pool *pgxpool.Pool, memberID int64
 	}
 	principalDelta := newPrincipal - principal
 
+	var idemPtr *string
+	if idemKey != "" {
+		idemPtr = &idemKey
+	}
 	if _, err := tx.Exec(ctx, `update members set balance_cents=$2, principal_balance_cents=$3, updated_at=now() where id=$1`,
 		memberID, newBal, newPrincipal); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `insert into member_balance_txns
-		(member_id, kind, delta_cents, principal_delta_cents, balance_after_cents, actor, note)
-		values ($1, 'adjust', $2, $3, $4, $5, $6)`,
-		memberID, deltaCents, principalDelta, newBal, platform.OperationActor(ctx), note); err != nil {
+		(member_id, kind, delta_cents, principal_delta_cents, balance_after_cents, actor, note, idempotency_key)
+		values ($1, 'adjust', $2, $3, $4, $5, $6, $7)`,
+		memberID, deltaCents, principalDelta, newBal, platform.OperationActor(ctx), note, idemPtr); err != nil {
 		return err
 	}
 	detail := fmt.Sprintf("余额调整 %s · 调后 %s · %s", platform.MoneyText(deltaCents), platform.PriceText(newBal), note)
@@ -1440,13 +1555,25 @@ func AdjustMemberBalance(ctx context.Context, pool *pgxpool.Pool, memberID int64
 
 // AdjustMemberPoints 人工调整积分（正增负减，禁止减成负数），写不可变台账与营运流水。
 func AdjustMemberPoints(ctx context.Context, pool *pgxpool.Pool, memberID int64, deltaPoints int, note string) error {
+	return AdjustMemberPointsWithIdem(ctx, pool, memberID, deltaPoints, note, "")
+}
+
+// AdjustMemberPointsWithIdem 支持幂等键的人工积分调账，防止重复提交双重调账并防止 int32 溢出。
+func AdjustMemberPointsWithIdem(ctx context.Context, pool *pgxpool.Pool, memberID int64, deltaPoints int, note, idemKey string) error {
 	if deltaPoints == 0 {
 		return platform.UserErr("调整积分不能为 0")
 	}
-	note = strings.TrimSpace(note)
+	if deltaPoints > maxAdjustPoints || deltaPoints < -maxAdjustPoints {
+		return platform.UserErr("单次积分调整幅度不能超过 1,000,000")
+	}
+	note, err := validateLoyaltyNote(note)
+	if err != nil {
+		return err
+	}
 	if note == "" {
 		return platform.UserErr("人工调整积分必须填写原因备注")
 	}
+	idemKey = NormalizeIdempotencyKey(idemKey)
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -1464,17 +1591,34 @@ func AdjustMemberPoints(ctx context.Context, pool *pgxpool.Pool, memberID int64,
 	if err != nil {
 		return err
 	}
+	if idemKey != "" {
+		var exists bool
+		if err := tx.QueryRow(ctx, `select exists(select 1 from member_point_txns where member_id=$1 and idempotency_key=$2)`,
+			memberID, idemKey).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return tx.Commit(ctx)
+		}
+	}
+	if int64(points)+int64(deltaPoints) > math.MaxInt32 {
+		return platform.UserErr("调整后积分超出系统上限")
+	}
 	newPoints := points + deltaPoints
 	if newPoints < 0 {
 		return platform.UserErr("调整后积分不能为负")
+	}
+	var idemPtr *string
+	if idemKey != "" {
+		idemPtr = &idemKey
 	}
 	if _, err := tx.Exec(ctx, `update members set points=$2, updated_at=now() where id=$1`, memberID, newPoints); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `insert into member_point_txns
-		(member_id, kind, delta_points, points_after, actor, note)
-		values ($1, 'adjust', $2, $3, $4, $5)`,
-		memberID, deltaPoints, newPoints, platform.OperationActor(ctx), note); err != nil {
+		(member_id, kind, delta_points, points_after, actor, note, idempotency_key)
+		values ($1, 'adjust', $2, $3, $4, $5, $6)`,
+		memberID, deltaPoints, newPoints, platform.OperationActor(ctx), note, idemPtr); err != nil {
 		return err
 	}
 	detail := fmt.Sprintf("积分调整 %+d · 调后 %d · %s", deltaPoints, newPoints, note)
@@ -1492,23 +1636,14 @@ type IssuePassResult struct {
 	Replayed    bool
 }
 
-// IssuePass 为会员办理或续费月卡：
-// - 支持扫码/现金/刷卡/其他，也支持直接从会员储值余额扣款（pay_method="balance"）；
-// - 若会员已有同方案在效月卡，自动顺延 starts_at = 原 expires_at，确保天数不浪费；
-// - 新开卡以酒吧营业日（07:00-次日07:00）为边界计算 expires_at，现场即买即用。
-func IssuePass(ctx context.Context, pool *pgxpool.Pool, memberID, planID int64, payMethod, note, idemKey string) (IssuePassResult, error) {
+// IssuePassTx 在已有事务中为会员办理或续费月卡，供 IssuePass 与 POS 原子建档办卡复用。
+func IssuePassTx(ctx context.Context, tx pgx.Tx, memberID, planID int64, payMethod, note, idemKey string) (IssuePassResult, error) {
 	method := normalizeRechargePayMethod(payMethod)
-	note = strings.TrimSpace(note)
-	idemKey = strings.TrimSpace(idemKey)
-	if len(idemKey) > 128 {
-		idemKey = idemKey[:128]
-	}
-
-	tx, err := pool.Begin(ctx)
+	note, err := validateLoyaltyNote(note)
 	if err != nil {
 		return IssuePassResult{}, err
 	}
-	defer tx.Rollback(ctx)
+	idemKey = NormalizeIdempotencyKey(idemKey)
 
 	var name, phone string
 	var balance, principal int
@@ -1520,9 +1655,6 @@ func IssuePass(ctx context.Context, pool *pgxpool.Pool, memberID, planID int64, 
 	}
 	if err != nil {
 		return IssuePassResult{}, err
-	}
-	if !active {
-		return IssuePassResult{}, platform.UserErr("该会员已停用，无法办卡")
 	}
 
 	if idemKey != "" {
@@ -1536,14 +1668,14 @@ func IssuePass(ctx context.Context, pool *pgxpool.Pool, memberID, planID int64, 
 				&existing.PriceCents, &existing.PayMethod, &existing.StartsAt, &existing.ExpiresAt,
 				&existing.UsedTotal, &existing.Status, &existing.Actor, &existing.Note, &existing.CreatedAt)
 		if err == nil {
-			if err := tx.Commit(ctx); err != nil {
-				return IssuePassResult{}, err
-			}
 			return IssuePassResult{Pass: existing, MemberName: name, MemberPhone: phone, Replayed: true}, nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return IssuePassResult{}, err
 		}
+	}
+	if !active {
+		return IssuePassResult{}, platform.UserErr("该会员已停用，无法办卡")
 	}
 
 	plan, err := GetPassPlan(ctx, tx, planID)
@@ -1581,19 +1713,22 @@ func IssuePass(ctx context.Context, pool *pgxpool.Pool, memberID, planID int64, 
 	now := time.Now()
 	var prevExpires time.Time
 	renewed := false
+	// 已用尽总次数的纯配额卡不再顺延排队，重购同方案立即生效，避免顾客付完钱却要等旧卡到期才能用
 	err = tx.QueryRow(ctx, `select expires_at from member_passes
 		where member_id=$1 and plan_id=$2 and status='active' and expires_at > $3
+		  and not (benefit_type = 'free_quota' and total_limit > 0 and used_total >= total_limit)
 		order by expires_at desc limit 1 for update`, memberID, plan.ID, now).Scan(&prevExpires)
 	var startsAt, expiresAt time.Time
 	if err == nil {
 		renewed = true
-		startsAt = prevExpires
-		expiresAt = prevExpires.AddDate(0, 0, plan.DurationDays)
+		prevUTC8 := prevExpires.In(platform.ReportZone)
+		startsAt = prevUTC8
+		expiresAt = prevUTC8.AddDate(0, 0, plan.DurationDays)
 	} else if errors.Is(err, pgx.ErrNoRows) {
 		startsAt = now
 		expiresAt = platform.BusinessDayStart(now).AddDate(0, 0, plan.DurationDays)
 		if !expiresAt.After(startsAt) {
-			expiresAt = startsAt.AddDate(0, 0, plan.DurationDays)
+			expiresAt = startsAt.In(platform.ReportZone).AddDate(0, 0, plan.DurationDays)
 		}
 	} else {
 		return IssuePassResult{}, err
@@ -1628,11 +1763,8 @@ func IssuePass(ctx context.Context, pool *pgxpool.Pool, memberID, planID int64, 
 	if renewed {
 		verb = "续费"
 	}
-	detail := fmt.Sprintf("%s「%s」· 实收 %s (%s) · 有效期至 %s", verb, plan.Name, platform.PriceText(plan.PriceCents), method, pass.ExpiresText())
+	detail := fmt.Sprintf("%s「%s」· 实收 %s (%s) · 有效期至 %s", verb, plan.Name, platform.PriceText(plan.PriceCents), pass.PayMethodText(), pass.ExpiresText())
 	if err := platform.LogOperation(ctx, tx, platform.OpPassIssue, platform.MemberSubject(name, phone), detail); err != nil {
-		return IssuePassResult{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return IssuePassResult{}, err
 	}
 	return IssuePassResult{
@@ -1643,7 +1775,31 @@ func IssuePass(ctx context.Context, pool *pgxpool.Pool, memberID, planID int64, 
 	}, nil
 }
 
+// IssuePass 为会员办理或续费月卡：
+// - 支持扫码/现金/刷卡/其他，也支持直接从会员储值余额扣款（pay_method="balance"）；
+// - 若会员已有同方案在效月卡，自动顺延 starts_at = 原 expires_at，确保天数不浪费；
+// - 新开卡以酒吧营业日（07:00-次日07:00）为边界计算 expires_at，现场即买即用。
+func IssuePass(ctx context.Context, pool *pgxpool.Pool, memberID, planID int64, payMethod, note, idemKey string) (IssuePassResult, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return IssuePassResult{}, err
+	}
+	defer tx.Rollback(ctx)
+	res, err := IssuePassTx(ctx, tx, memberID, planID, payMethod, note, idemKey)
+	if err != nil {
+		return IssuePassResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return IssuePassResult{}, err
+	}
+	return res, nil
+}
+
 func RevokePass(ctx context.Context, pool *pgxpool.Pool, memberID, passID int64, note string) error {
+	cleanNote, err := validateLoyaltyNote(note)
+	if err != nil {
+		return err
+	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -1673,12 +1829,12 @@ func RevokePass(ctx context.Context, pool *pgxpool.Pool, memberID, passID int64,
 	}
 
 	if _, err := tx.Exec(ctx, `update member_passes set status='revoked', note=case when $2<>'' then $2 else note end where id=$1`,
-		passID, strings.TrimSpace(note)); err != nil {
+		passID, cleanNote); err != nil {
 		return err
 	}
 	detail := fmt.Sprintf("作废「%s」#%d", planName, passID)
-	if strings.TrimSpace(note) != "" {
-		detail += " · " + strings.TrimSpace(note)
+	if cleanNote != "" {
+		detail += " · " + cleanNote
 	}
 	if err := platform.LogOperation(ctx, tx, platform.OpPassRevoke, platform.MemberSubject(name, phone), detail); err != nil {
 		return err
@@ -1862,12 +2018,18 @@ func ApplyCheckoutTx(ctx context.Context, tx pgx.Tx, req CheckoutApplyRequest) e
 		}
 	}
 	if p.PointsEarned > 0 {
-		curPoints += p.PointsEarned
-		if _, err := tx.Exec(ctx, `insert into member_point_txns
-			(member_id, kind, delta_points, points_after, payment_id, actor, note)
-			values ($1, 'earn', $2, $3, $4, $5, $6)`,
-			m.ID, p.PointsEarned, curPoints, req.PaymentID, actor, req.SpotLabel+" 消费"); err != nil {
-			return err
+		earned := p.PointsEarned
+		if int64(curPoints)+int64(earned) > math.MaxInt32 {
+			earned = math.MaxInt32 - curPoints
+		}
+		if earned > 0 {
+			curPoints += earned
+			if _, err := tx.Exec(ctx, `insert into member_point_txns
+				(member_id, kind, delta_points, points_after, payment_id, actor, note)
+				values ($1, 'earn', $2, $3, $4, $5, $6)`,
+				m.ID, earned, curPoints, req.PaymentID, actor, req.SpotLabel+" 消费"); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1891,18 +2053,23 @@ func ApplyCheckoutTx(ctx context.Context, tx pgx.Tx, req CheckoutApplyRequest) e
 func resolveNextTierTx(ctx context.Context, tx pgx.Tx, curTierID *int64, newLifetime int64) (*int64, error) {
 	nextTierID := curTierID
 	var curMinSpent int
+	curDiscountBPS := 10000
+	curActive := false
 	if curTierID != nil {
-		if err := tx.QueryRow(ctx, `select coalesce(min_spent_cents, 0) from member_tiers where id=$1`, *curTierID).Scan(&curMinSpent); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		err := tx.QueryRow(ctx, `select active, coalesce(min_spent_cents, 0), coalesce(discount_bps, 10000)
+			from member_tiers where id=$1`, *curTierID).Scan(&curActive, &curMinSpent, &curDiscountBPS)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
 	}
 	var bestTierID int64
-	var bestMinSpent int
-	err := tx.QueryRow(ctx, `select id, min_spent_cents from member_tiers
+	var bestMinSpent, bestDiscountBPS int
+	err := tx.QueryRow(ctx, `select id, min_spent_cents, discount_bps from member_tiers
 		where active and min_spent_cents <= $1
-		order by min_spent_cents desc, discount_bps asc, id asc limit 1`, newLifetime).Scan(&bestTierID, &bestMinSpent)
+		order by min_spent_cents desc, discount_bps asc, id asc limit 1`, newLifetime).Scan(&bestTierID, &bestMinSpent, &bestDiscountBPS)
 	if err == nil {
-		if curTierID == nil || bestMinSpent > curMinSpent {
+		// 仅在无等级、当前等级已停用，或候选等级门槛更高且折率不低于（即 discount_bps <=）当前手工 VIP 折率时升档
+		if curTierID == nil || !curActive || (bestMinSpent > curMinSpent && bestDiscountBPS <= curDiscountBPS) {
 			nextTierID = &bestTierID
 		}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
@@ -1929,13 +2096,19 @@ func ApplyFreeFlowPurchaseTx(ctx context.Context, tx pgx.Tx, req FreeFlowPurchas
 	m := req.Member
 	curPoints := m.Points
 	if req.PointsEarned > 0 {
-		curPoints += req.PointsEarned
-		if _, err := tx.Exec(ctx, `insert into member_point_txns
-			(member_id, kind, delta_points, points_after, payment_id, actor, note)
-			values ($1, 'earn', $2, $3, $4, $5, $6)`,
-			m.ID, req.PointsEarned, curPoints, req.PaymentID, platform.OperationActor(ctx),
-			req.SpotLabel+" 畅饮券 · "+req.RuleName); err != nil {
-			return err
+		earned := req.PointsEarned
+		if int64(curPoints)+int64(earned) > math.MaxInt32 {
+			earned = math.MaxInt32 - curPoints
+		}
+		if earned > 0 {
+			curPoints += earned
+			if _, err := tx.Exec(ctx, `insert into member_point_txns
+				(member_id, kind, delta_points, points_after, payment_id, actor, note)
+				values ($1, 'earn', $2, $3, $4, $5, $6)`,
+				m.ID, earned, curPoints, req.PaymentID, platform.OperationActor(ctx),
+				req.SpotLabel+" 畅饮券 · "+req.RuleName); err != nil {
+				return err
+			}
 		}
 	}
 	newLifetime := m.LifetimeSpentCents + int64(req.FeeCents)

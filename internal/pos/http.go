@@ -467,6 +467,10 @@ func (s *Service) PosMemberQuickCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		bonusCents = c
 	}
+	if payCents == 0 && bonusCents > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "填写赠金时必须同时填写大于 0 的充值实收金额"})
+		return
+	}
 	if payCents > 0 {
 		if err := s.validatePosRechargeBonus(role, payCents, bonusCents); err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
@@ -474,75 +478,44 @@ func (s *Service) PosMemberQuickCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	planID, _ := strconv.ParseInt(r.FormValue("pass_plan_id"), 10, 64)
-	passMethod := strings.TrimSpace(r.FormValue("pass_method"))
-	if planID > 0 {
-		plan, perr := loyalty.GetPassPlan(ctx, s.pool, planID)
-		if errors.Is(perr, pgx.ErrNoRows) || !plan.Active {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "月卡方案不存在或已停用"})
+	var planID int64
+	if rawPlan := strings.TrimSpace(r.FormValue("pass_plan_id")); rawPlan != "" && rawPlan != "0" {
+		pid, perr := strconv.ParseInt(rawPlan, 10, 64)
+		if perr != nil || pid < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "月卡方案参数不正确"})
 			return
 		}
-		if perr != nil {
-			writeJSONUserErr(w, perr, "校验月卡方案失败")
+		planID = pid
+	}
+	var orderID int64
+	if rawOrder := strings.TrimSpace(r.FormValue("order_id")); rawOrder != "" && rawOrder != "0" {
+		oid, oerr := strconv.ParseInt(rawOrder, 10, 64)
+		if oerr != nil || oid < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "账单参数不正确"})
 			return
 		}
-		if strings.EqualFold(passMethod, "balance") && plan.PriceCents > 0 && payCents+bonusCents < plan.PriceCents {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "储值余额不足购买所选月卡"})
-			return
-		}
+		orderID = oid
 	}
 
-	orderID, _ := strconv.ParseInt(r.FormValue("order_id"), 10, 64)
-	if orderID > 0 {
-		var closedAt *time.Time
-		if oerr := s.pool.QueryRow(ctx, `select closed_at from orders where id=$1`, orderID).Scan(&closedAt); errors.Is(oerr, pgx.ErrNoRows) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "找不到要绑定的账单"})
-			return
-		} else if oerr != nil {
-			writeJSONUserErr(w, oerr, "校验账单失败")
-			return
-		} else if closedAt != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "这张账单已经结清，不能绑定会员"})
-			return
-		}
-	}
-
-	memberID, err := loyalty.QuickCreateMember(ctx, s.pool, r.FormValue("name"), r.FormValue("phone"))
+	res, err := QuickSetupMember(ctx, s.pool, QuickSetupMemberRequest{
+		Name:           r.FormValue("name"),
+		Phone:          r.FormValue("phone"),
+		PayCents:       payCents,
+		BonusCents:     bonusCents,
+		RechargeMethod: r.FormValue("recharge_method"),
+		PassPlanID:     planID,
+		PassMethod:     r.FormValue("pass_method"),
+		OrderID:        orderID,
+		IdempotencyKey: r.FormValue("idempotency_key"),
+	})
 	if err != nil {
-		writeJSONUserErr(w, err, "创建会员失败，请稍后重试")
+		writeJSONUserErr(w, err, "快捷建档失败，请稍后重试")
 		return
 	}
 
-	respondPartialErr := func(err error, fallback string) {
-		msg := fallback
-		if um, ok := platform.UserErrorMessage(err); ok {
-			msg = um
-		} else {
-			log.Printf("pos quick member partial (%d): %v", memberID, err)
-		}
-		if orderID > 0 {
-			_ = BindOrderMember(ctx, s.pool, orderID, memberID)
-		}
-		snap, _ := loyalty.LoadCheckoutMemberSnapshot(ctx, s.pool, memberID, 0, time.Now(), false)
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error":   msg,
-			"partial": true,
-			"member":  toMemberDTO(snap, maskPhone),
-		})
-	}
-
-	idem := strings.TrimSpace(r.FormValue("idempotency_key"))
-	if payCents > 0 {
-		rIdem := ""
-		if idem != "" {
-			rIdem = idem + ":recharge"
-		}
-		rec, err := loyalty.RechargeMember(ctx, s.pool, memberID, payCents, bonusCents, r.FormValue("recharge_method"), "POS快捷开户充值", rIdem)
-		if err != nil {
-			respondPartialErr(err, "开户成功但充值失败，请直接点「充值」继续")
-			return
-		}
-		if !rec.Replayed && s.bus != nil {
+	if s.bus != nil {
+		if res.Recharge != nil && !res.Recharge.Replayed {
+			rec := res.Recharge
 			s.bus.Publish(ctx, event.EventMemberRecharged, platform.MemberEventSubject(rec.MemberName), map[string]any{
 				"member_id":           rec.MemberID,
 				"pay_cents":           rec.PayCents,
@@ -551,19 +524,8 @@ func (s *Service) PosMemberQuickCreate(w http.ResponseWriter, r *http.Request) {
 				"pay_method":          rec.PayMethod,
 			})
 		}
-	}
-
-	if planID > 0 {
-		pIdem := ""
-		if idem != "" {
-			pIdem = idem + ":pass"
-		}
-		passRes, err := loyalty.IssuePass(ctx, s.pool, memberID, planID, passMethod, "POS快捷办卡", pIdem)
-		if err != nil {
-			respondPartialErr(err, "会员已建档，但办理月卡失败，请点「办/续月卡」重试")
-			return
-		}
-		if !passRes.Replayed && s.bus != nil {
+		if res.Pass != nil && !res.Pass.Replayed {
+			passRes := res.Pass
 			s.bus.Publish(ctx, event.EventPassPurchased, platform.MemberEventSubject(passRes.MemberName), map[string]any{
 				"member_id":   passRes.Pass.MemberID,
 				"pass_id":     passRes.Pass.ID,
@@ -576,19 +538,7 @@ func (s *Service) PosMemberQuickCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if orderID > 0 {
-		if err := BindOrderMember(ctx, s.pool, orderID, memberID); err != nil {
-			respondPartialErr(err, "会员已创建但绑定本单失败")
-			return
-		}
-	}
-
-	snap, err := loyalty.LoadCheckoutMemberSnapshot(ctx, s.pool, memberID, 0, time.Now(), false)
-	if err != nil {
-		writeJSONUserErr(w, err, "读取会员信息失败")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"member": toMemberDTO(snap, maskPhone)})
+	writeJSON(w, http.StatusOK, map[string]any{"member": toMemberDTO(res.Member, maskPhone)})
 }
 
 func (s *Service) PosMemberRecharge(w http.ResponseWriter, r *http.Request) {
@@ -720,22 +670,54 @@ func parsePayRequest(r *http.Request, cfg settings.LoyaltyConfig) ([]int64, PayO
 		ActorRole:      platform.ActorRole(r.Context()),
 		LoyaltyCfg:     &cfg,
 	}
-	if cups, err := strconv.Atoi(strings.TrimSpace(r.FormValue("pass_cups"))); err == nil && cups > 0 {
-		opts.PassCupsRequested = cups
-	}
-	if rawExp := strings.TrimSpace(r.FormValue("expected_total_cents")); rawExp != "" {
-		if v, err := strconv.Atoi(rawExp); err == nil && v >= 0 {
-			opts.ExpectedTotalCents = &v
+	if rawCups := strings.TrimSpace(r.FormValue("pass_cups")); rawCups != "" {
+		cups, err := strconv.Atoi(rawCups)
+		if err != nil || cups < 0 {
+			return nil, opts, platform.UserErr("月卡核销杯数格式不正确")
+		}
+		if cups > 0 {
+			opts.PassCupsRequested = cups
 		}
 	}
-	if r.Form.Has("member_id") {
-		mid, _ := strconv.ParseInt(strings.TrimSpace(r.FormValue("member_id")), 10, 64)
-		opts.MemberID = &mid
+	if rawExp := strings.TrimSpace(r.FormValue("expected_total_cents")); rawExp != "" {
+		v, err := strconv.Atoi(rawExp)
+		if err != nil || v < 0 {
+			return nil, opts, platform.UserErr("校验金额参数格式不正确")
+		}
+		opts.ExpectedTotalCents = &v
 	}
-	if pid, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("pass_id")), 10, 64); err == nil && pid > 0 {
+	if rawExt := strings.TrimSpace(r.FormValue("expected_external_cents")); rawExt != "" {
+		v, err := strconv.Atoi(rawExt)
+		if err != nil || v < 0 {
+			return nil, opts, platform.UserErr("校验补差金额参数格式不正确")
+		}
+		opts.ExpectedExternalCents = &v
+	}
+	if r.Form.Has("member_id") {
+		rawMID := strings.TrimSpace(r.FormValue("member_id"))
+		if rawMID == "" || rawMID == "0" {
+			var zero int64
+			opts.MemberID = &zero
+		} else {
+			mid, err := strconv.ParseInt(rawMID, 10, 64)
+			if err != nil || mid < 0 {
+				return nil, opts, platform.UserErr("会员编号格式不正确")
+			}
+			opts.MemberID = &mid
+		}
+	}
+	if rawPID := strings.TrimSpace(r.FormValue("pass_id")); rawPID != "" && rawPID != "0" {
+		pid, err := strconv.ParseInt(rawPID, 10, 64)
+		if err != nil || pid < 0 {
+			return nil, opts, platform.UserErr("月卡编号格式不正确")
+		}
 		opts.MemberPassID = &pid
 	}
-	if rid, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("discount_rule_id")), 10, 64); err == nil && rid > 0 {
+	if rawRID := strings.TrimSpace(r.FormValue("discount_rule_id")); rawRID != "" && rawRID != "0" {
+		rid, err := strconv.ParseInt(rawRID, 10, 64)
+		if err != nil || rid < 0 {
+			return nil, opts, platform.UserErr("折扣规则编号格式不正确")
+		}
 		opts.DiscountRuleID = &rid
 	}
 	cKind := strings.TrimSpace(r.FormValue("custom_discount_kind"))
@@ -744,6 +726,9 @@ func parsePayRequest(r *http.Request, cfg settings.LoyaltyConfig) ([]int64, PayO
 		scope := strings.TrimSpace(r.FormValue("custom_discount_scope"))
 		if scope == "" {
 			scope = "all"
+		}
+		if scope != "all" && scope != "beer" && scope != "retail" {
+			return nil, opts, platform.UserErr("不支持的自定义折扣适用范围")
 		}
 		switch cKind {
 		case "percent":
@@ -777,11 +762,22 @@ func parsePayRequest(r *http.Request, cfg settings.LoyaltyConfig) ([]int64, PayO
 
 func (s *Service) PosPreviewPay(w http.ResponseWriter, r *http.Request) {
 	orderID, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	maskPhone := !loyalty.CanCustomDiscount(platform.ActorRole(r.Context()))
+	role := platform.ActorRole(r.Context())
+	maskPhone := !loyalty.CanCustomDiscount(role)
 	ids, opts, err := parsePayRequest(r, s.loyaltyConfig())
 	if err != nil {
 		writeJSONUserErr(w, err, "参数格式不正确")
 		return
+	}
+	// 店员仅允许试算该订单当前已绑定的会员，避免借只读预览接口按递增 member_id 枚举全店会员余额
+	if maskPhone && opts.MemberID != nil && *opts.MemberID > 0 {
+		var boundMID *int64
+		if qerr := s.pool.QueryRow(r.Context(), `select member_id from orders where id=$1`, orderID).Scan(&boundMID); qerr == nil {
+			if boundMID == nil || *boundMID != *opts.MemberID {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "请先将会员绑定到当前台位后再试算"})
+				return
+			}
+		}
 	}
 	pricing, snap, err := PreviewCheckout(r.Context(), s.pool, orderID, ids, opts)
 	if err != nil {
@@ -847,13 +843,17 @@ func (s *Service) afterPayEffects(ctx context.Context, res PayResult) {
 			"lines":                    res.Lines,
 		})
 		if res.PassCupsUsed > 0 {
+			saved := res.PassQuotaSavedCents
+			if saved <= 0 {
+				saved = res.PassDiscountCents
+			}
 			s.bus.Publish(ctx, event.EventPassRedeemed, platform.MemberEventSubject(res.MemberName), map[string]any{
 				"payment_id":  res.PaymentID,
 				"order_id":    res.OrderID,
 				"member_id":   res.MemberID,
 				"pass_id":     res.MemberPassID,
 				"cups":        res.PassCupsUsed,
-				"saved_cents": res.PassDiscountCents,
+				"saved_cents": saved,
 			})
 		}
 		for _, low := range res.LowStock {
@@ -893,9 +893,13 @@ func (s *Service) PosFreeFlowStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.afterPayEffects(r.Context(), res)
+	expNote := "本营业日 07:00 截止"
+	if res.FreeFlowExpiresAt != nil {
+		expNote = "有效至 " + platform.DateTimeText(res.FreeFlowExpiresAt)
+	}
 	platform.RedirectMsg(w, r, back,
-		fmt.Sprintf("已收款 %s 开通单人畅饮（当日营业日有效至次日 07:00），现在可点击活动内酒品按 ¥0 记账",
-			platform.PriceText(res.AmountCents)))
+		fmt.Sprintf("已收款 %s 开通单人畅饮（%s），现在可点击活动内酒品按 ¥0 记账",
+			platform.PriceText(res.AmountCents), expNote))
 }
 
 func (s *Service) PosFreeFlowEnd(w http.ResponseWriter, r *http.Request) {
@@ -952,7 +956,11 @@ func (s *Service) PosPay(w http.ResponseWriter, r *http.Request) {
 	}
 	// 纯畅饮出酒记账（实付 ¥0 且台位保持开启）：直接回到本台位继续续杯点单，减少无效跳转
 	if res.AmountCents == 0 && res.FreeFlowCups > 0 && !res.Closed {
-		notes = append([]string{fmt.Sprintf("已记账 %d 杯畅饮出酒（已扣桶容成本），台位保持开启", res.FreeFlowCups)}, notes...)
+		msg := fmt.Sprintf("已记账 %d 杯畅饮出酒（已扣桶容成本），台位保持开启", res.FreeFlowCups)
+		if res.PassCupsUsed > 0 {
+			msg = fmt.Sprintf("已记账 %d 杯畅饮出酒并核销 %d 杯月卡，台位保持开启", res.FreeFlowCups, res.PassCupsUsed)
+		}
+		notes = append([]string{msg}, notes...)
 		platform.RedirectMsg(w, r, back, strings.Join(notes, "；"))
 		return
 	}

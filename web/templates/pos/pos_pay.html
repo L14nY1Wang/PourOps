@@ -163,10 +163,11 @@
   <div class="amount-box">
     <p class="amount-label">本次实付</p>
     <p class="amount">{{.Pay.AmountText}}</p>
-    <p class="amount-meta">共 {{.Pay.Items}} 件商品{{if .Pay.HasDiscount}} · 原价 {{.Pay.GrossText}} · 优惠 -{{.Pay.DiscountText}}{{end}}</p>
+    <p class="amount-meta">共 {{.Pay.Items}} 件商品{{if .Pay.HasEffectiveDiscount}} · 原价 {{.Pay.GrossText}} · 优惠 -{{.Pay.EffectiveDiscountText}}{{end}}</p>
   </div>
 
   {{if or (gt .Pay.ExternalPaidCents 0) (and (gt .Pay.Amount 0) (eq .Pay.BalancePaidCents 0))}}
+    {{if eq .Pay.Method "qr"}}
   <div class="qr">
     <span class="qr-icon" aria-hidden="true">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -179,6 +180,9 @@
       <p class="qr-note">当前没有在线支付通道，也不会生成二维码。这单按店员人工确认收款记账，请勿让顾客扫任何屏幕收款。</p>
     </div>
   </div>
+    {{else}}
+  <p class="notice">本单已按「{{.Pay.MethodText}} · 人工确认」完成收款记账。</p>
+    {{end}}
   {{else if eq .Pay.Method "free_flow"}}
   <p class="notice">本单为畅饮出酒记账核销（¥0），已计入酒桶销量与成本，台位继续保持开启。</p>
   {{else}}

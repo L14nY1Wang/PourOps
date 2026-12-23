@@ -129,6 +129,7 @@
     <span class="text-muted"><i class="bi bi-person me-1" aria-hidden="true"></i>{{.Payment.ActorText}}</span>
     {{if .Payment.MemberName}}<span class="badge bg-info text-dark">{{.Payment.MemberName}}</span>{{end}}
     {{if .Payment.DiscountLabel}}<span class="badge bg-warning text-dark">{{.Payment.DiscountLabel}}</span>{{end}}
+    {{if .Payment.DiscountNote}}<span class="text-muted small">备注：{{.Payment.DiscountNote}}</span>{{end}}
     <span class="spacer"></span>
     {{if .Payment.HasEffectiveDiscount}}<span class="text-muted small">原价 {{.Payment.GrossText}} · 省 {{.Payment.EffectiveDiscountText}}</span>{{end}}
     {{if gt .Payment.FreeFlowDiscount 0}}<span class="text-muted small">畅饮出酒折合原价 {{.Payment.FreeFlowDiscountText}}</span>{{end}}
@@ -175,7 +176,7 @@
           <td class="wrap-cell"><strong>{{.Name}}</strong><div class="text-muted small">{{.KindText}}</div></td>
           <td class="text-muted">{{.Detail}}</td>
           <td class="num">{{.QtyText}}</td>
-          <td class="num"><strong>{{.AmountText}}</strong></td>
+          <td class="num"><strong>{{.NetAmountText}}</strong></td>
         </tr>
       {{end}}
       </tbody>
@@ -203,7 +204,7 @@
           <td class="wrap-cell"><strong>{{.Name}}</strong><div class="text-muted small">{{.KindText}}</div></td>
           <td class="text-muted">{{.Detail}}</td>
           <td class="num">{{.QtyText}}</td>
-          <td class="num"><strong>{{.AmountText}}</strong></td>
+          <td class="num"><strong>{{.NetAmountText}}</strong></td>
         </tr>
       {{end}}
       </tbody>

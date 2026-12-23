@@ -226,7 +226,7 @@ func TestFreeFlowReportReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if posIn.Received != 13000 || posIn.Orders != 1 {
+	if posIn.Received != 13000 || posIn.Orders != 1 || posIn.Payments != 2 {
 		t.Fatalf("POSInsights 不对: %+v", posIn)
 	}
 
@@ -243,11 +243,137 @@ func TestFreeFlowReportReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recOrd.Total != 13000 || recOrd.Paid != 13000 || recOrd.Pending != 0 || recOrd.Discount != 0 ||
+	if recOrd.Gross != 13000 || recOrd.Discount != 0 || recOrd.Total != 13000 || recOrd.Gross-recOrd.Discount != recOrd.Total ||
+		recOrd.Paid != 13000 || recOrd.Pending != 0 ||
 		recOrd.Status != "settled" || len(unpaid) != 0 || len(recOrd.FreeFlows) != 1 || recOrd.FreeFlows[0].RecordedCups != 2 {
-		t.Fatalf("畅饮订单审计明细不对: order=%+v unpaid=%d", recOrd, len(unpaid))
+		t.Fatalf("畅饮订单审计明细不对（需满足 Gross-Discount==Total）: order=%+v unpaid=%d", recOrd, len(unpaid))
 	}
 	if len(checkouts) != 2 || checkouts[1].Payment.EffectiveDiscount() != 0 || checkouts[1].Payment.FreeFlowDiscount != 9000 {
 		t.Fatalf("畅饮付款卡片让利口径不对: %+v", checkouts)
+	}
+
+	// 追加一张纯 ¥0 畅饮出酒记账单，验证 POSInsights.Payments 与分时段笔数均排除 ¥0 method='free_flow' 记账行
+	orderID2, err := pos.EnsureOrder(ctx, pool, "table-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pos.StartOrderFreeFlow(ctx, pool, pos.ManualGateway{}, orderID2, ruleID, pos.FreeFlowStartOptions{
+		Method: "cash", IdempotencyKey: "rep-ff-2-start", ActorRole: ui.RoleManager,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	posBeforePour := loadPOSInsightsSnapshot(t, pool, start, end)
+	if posBeforePour.Received != 23000 || posBeforePour.Orders != 2 || posBeforePour.Payments != 3 {
+		t.Fatalf("开通第二张畅饮后 POSInsights 应为 received=23000 orders=2 payments=3，实际 %+v", posBeforePour)
+	}
+	if err := pos.AddBeerOrderItem(ctx, pool, orderID2, kegID, 330); err != nil {
+		t.Fatal(err)
+	}
+	pourRes, err := pos.PayItemsWithOptions(ctx, pool, pos.ManualGateway{}, orderID2, unpaidIDs(t, pool, orderID2), pos.PayOptions{
+		Method:         "cash",
+		IdempotencyKey: "rep-ff-2-pour",
+	})
+	if err != nil {
+		t.Fatalf("纯畅饮 ¥0 记账失败: %v", err)
+	}
+	if pourRes.AmountCents != 0 || pourRes.Method != "free_flow" {
+		t.Fatalf("纯畅饮记账应为 ¥0 且 method=free_flow，实际 %+v", pourRes)
+	}
+
+	posAfterPour := loadPOSInsightsSnapshot(t, pool, start, end)
+	var hourPayments int64
+	for _, h := range posAfterPour.Hours {
+		hourPayments += h.Payments
+	}
+	if posAfterPour.Received != 23000 || posAfterPour.Orders != 2 || posAfterPour.Payments != 3 || hourPayments != 3 {
+		t.Fatalf("纯 ¥0 free_flow 出酒记账不应增加 POSInsights.Payments 或分时段笔数，实际 pos=%+v hourPayments=%d", posAfterPour, hourPayments)
+	}
+	recOrd2, _, _, _, err := LoadRecordDetail(ctx, pool, orderID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recOrd2.Gross != 10000 || recOrd2.Discount != 0 || recOrd2.Total != 10000 || recOrd2.Gross-recOrd2.Discount != recOrd2.Total {
+		t.Fatalf("纯畅饮单 Gross-Discount==Total 校验失败: %+v", recOrd2)
+	}
+}
+
+func TestLoyaltyInsightsBalancePassBuyAndAdjust(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := platform.WithActorRole(platform.WithActor(context.Background(), "mgr1"), ui.RoleManager)
+
+	retailID := seedRetail(t, pool, 3000, 1000, 10)
+	memberID, err := loyalty.QuickCreateMember(ctx, pool, "储值买卡与调账会员", "13800007777")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loyalty.RechargeMember(ctx, pool, memberID, 50000, 5000, "qr", "首充", "rc-bal-pass-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	balPlanID, err := loyalty.SavePassPlan(ctx, pool, loyalty.PassPlan{
+		Name: "储值购月卡测试", PriceCents: 19900, DurationDays: 31, Scope: "beer",
+		BenefitType: "free_quota", DailyLimit: 1, Active: true, SortOrder: 91,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cashPlanID, err := loyalty.SavePassPlan(ctx, pool, loyalty.PassPlan{
+		Name: "现金购月卡测试", PriceCents: 9900, DurationDays: 31, Scope: "all",
+		BenefitType: "discount", DiscountBPS: 9000, Active: true, SortOrder: 92,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 储值余额购月卡（19900）：计入 BalancePassBuyCents 与 BalanceConsumedCents，不得计入 PassSalesCashCents
+	if _, err := loyalty.IssuePass(ctx, pool, memberID, balPlanID, "balance", "余额购卡", "ps-bal-buy-1"); err != nil {
+		t.Fatalf("储值余额购月卡失败: %v", err)
+	}
+	// 2. 现金购月卡（9900）：计入 PassSalesCashCents
+	if _, err := loyalty.IssuePass(ctx, pool, memberID, cashPlanID, "cash", "现金购卡", "ps-cash-buy-1"); err != nil {
+		t.Fatalf("现金购月卡失败: %v", err)
+	}
+	// 3. 普通储值消费（3000）：与余额购月卡合计为 BalanceConsumedCents = 22900
+	orderID, err := pos.EnsureOrder(ctx, pool, "bar-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pos.AddRetailOrderItem(ctx, pool, orderID, retailID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pos.PayItemsWithOptions(ctx, pool, pos.ManualGateway{}, orderID, unpaidIDs(t, pool, orderID), pos.PayOptions{
+		MemberID:       &memberID,
+		Method:         "balance",
+		IdempotencyKey: "pay-bal-retail-1",
+	}); err != nil {
+		t.Fatalf("储值结账失败: %v", err)
+	}
+	// 4. 人工余额调账（+2500 与 -1000，净调账 +1500）
+	if err := loyalty.AdjustMemberBalance(ctx, pool, memberID, 2500, "系统补偿"); err != nil {
+		t.Fatal(err)
+	}
+	if err := loyalty.AdjustMemberBalance(ctx, pool, memberID, -1000, "手工扣减"); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	start := platform.BusinessDayStart(now)
+	end := start.AddDate(0, 0, 1)
+	tx, err := beginReadOnlyTimeoutTx(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+
+	li, err := LoadLoyaltyInsights(ctx, tx, start, end, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if li.BalancePassBuyCents != 19900 || li.BalanceConsumedCents != 22900 ||
+		li.PassSalesCashCents != 9900 || li.BalanceAdjustCents != 1500 ||
+		li.RechargeCashCents != 50000 || li.RechargeBonusCents != 5000 ||
+		li.ExternalReceivedCents != 0 || li.TotalCashInflowCents() != 59900 ||
+		li.TotalBalanceLiability != 33600 {
+		t.Fatalf("LoyaltyInsights 储值购卡与余额调账口径不对: %+v", li)
 	}
 }

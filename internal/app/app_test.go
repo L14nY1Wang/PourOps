@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -19,9 +20,10 @@ import (
 	"pourops/internal/screen"
 	"pourops/internal/settings"
 	"pourops/internal/ui"
+	"pourops/migrations"
 )
 
-// TestAllTemplatesRender 验证全部 19 个内嵌模板均可在真实静态资源清单下零报错渲染并输出资源哈希。
+// TestAllTemplatesRender 验证全部 24 个内嵌模板均可在真实静态资源清单下零报错渲染并输出资源哈希。
 func TestAllTemplatesRender(t *testing.T) {
 	assets, err := NewAssets()
 	if err != nil {
@@ -569,5 +571,76 @@ func TestNewHandlerSmoke(t *testing.T) {
 	h.ServeHTTP(recCSRF, reqCSRF)
 	if recCSRF.Code != http.StatusForbidden {
 		t.Fatalf("跨站 POST 应 403，得到 %d", recCSRF.Code)
+	}
+}
+
+func TestStaffBlockedFromAdminRoutes(t *testing.T) {
+	pool := platform.NewTestPool(t, migrations.FS)
+	ctx := context.Background()
+
+	uid, err := auth.SaveUser(ctx, pool, auth.User{Username: "staff_smoke", Role: auth.RoleStaff, Active: true}, "secret123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := auth.GetUser(ctx, pool, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assets, err := NewAssets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsStore := settings.NewSettingsStore(pool, "PourOps")
+	bus := event.NewEventBus()
+	defer bus.Close(t.Context())
+	screenHub := screen.NewHub(bus)
+	renderer := NewRenderer(assets, settingsStore.Brand)
+	posters, err := catalog.NewPosterStore(filepath.Join(t.TempDir(), "posters"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	h := NewHandler(Deps{
+		Pool:         pool,
+		Settings:     settingsStore,
+		Bus:          bus,
+		ScreenHub:    screenHub,
+		Assets:       assets,
+		Renderer:     renderer,
+		Posters:      posters,
+		Secret:       secret,
+		JiuheBaseURL: "https://mall.jiuhehe.com/api",
+	})
+	cookie := &http.Cookie{
+		Name:  auth.SessionCookie,
+		Value: auth.NewService(pool, secret, nil).SignSession(u.ID, u.AuthVersion, time.Now().Add(time.Hour)),
+	}
+
+	for _, path := range []string{"/admin/", "/admin/analytics", "/admin/members", "/admin/passes", "/admin/discounts", "/admin/settings"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/pos/" {
+			t.Fatalf("店员 GET %s 应被拦截跳转 /pos/，实际 %d loc=%q", path, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+	for _, postPath := range []string{"/admin/members", "/admin/passes/plans", "/admin/discounts/rules", "/admin/settings/general"} {
+		req := httptest.NewRequest(http.MethodPost, postPath, nil)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/pos/" {
+			t.Fatalf("店员 POST %s 应被拦截跳转 /pos/，实际 %d loc=%q", postPath, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+
+	reqPOS := httptest.NewRequest(http.MethodGet, "/pos/", nil)
+	reqPOS.AddCookie(cookie)
+	recPOS := httptest.NewRecorder()
+	h.ServeHTTP(recPOS, reqPOS)
+	if recPOS.Code != http.StatusOK {
+		t.Fatalf("店员访问 /pos/ 应返回 200，实际 %d", recPOS.Code)
 	}
 }

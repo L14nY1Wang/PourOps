@@ -31,6 +31,7 @@ const (
 	MaxPointsPerYuan       = 1000
 	MaxPointsRedeemRate    = 100000
 	MaxRechargePresetCount = 12
+	MaxRechargePresetCents = 10_000_000
 )
 
 // RechargePreset 定义会员快捷充值档位（实充金额与赠送金额，均以分为单位）。
@@ -70,23 +71,37 @@ func DefaultLoyaltyConfig() LoyaltyConfig {
 }
 
 // Normalized 返回合法范围内且去重排序后的会员积分与充值参数。
+// RechargePresets 为 nil 表示未配置，回退默认档位；非 nil 空切片表示门店显式清空快捷充值档位。
 func (c LoyaltyConfig) Normalized() LoyaltyConfig {
 	c.PointsPerYuan = platform.ClampRange(c.PointsPerYuan, 0, MaxPointsPerYuan)
 	c.PointsRedeemRate = platform.ClampRange(c.PointsRedeemRate, 0, MaxPointsRedeemRate)
 	c.PointsMaxPct = platform.ClampRange(c.PointsMaxPct, 0, 100)
-	clean := make([]RechargePreset, 0, len(c.RechargePresets))
+	if c.RechargePresets == nil {
+		c.RechargePresets = defaultRechargePresetsCopy()
+		return c
+	}
+	clean := make([]RechargePreset, 0, min(len(c.RechargePresets), MaxRechargePresetCount))
+	seen := make(map[[2]int]bool, len(c.RechargePresets))
 	for _, p := range c.RechargePresets {
-		if p.PayCents <= 0 || p.BonusCents < 0 {
+		if p.PayCents <= 0 || p.PayCents > MaxRechargePresetCents || p.BonusCents < 0 || p.BonusCents > MaxRechargePresetCents {
 			continue
 		}
+		key := [2]int{p.PayCents, p.BonusCents}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		clean = append(clean, p)
 		if len(clean) >= MaxRechargePresetCount {
 			break
 		}
 	}
-	if len(clean) == 0 {
-		clean = defaultRechargePresetsCopy()
-	}
+	slices.SortFunc(clean, func(a, b RechargePreset) int {
+		if a.PayCents != b.PayCents {
+			return a.PayCents - b.PayCents
+		}
+		return a.BonusCents - b.BonusCents
+	})
 	c.RechargePresets = clean
 	return c
 }
@@ -261,6 +276,9 @@ func (s *SettingsStore) Refresh(ctx context.Context) error {
 		case "loyalty_recharge_presets":
 			var presets []RechargePreset
 			if err := json.Unmarshal([]byte(v), &presets); err == nil {
+				if presets == nil {
+					presets = []RechargePreset{}
+				}
 				base.Loyalty.RechargePresets = presets
 			}
 		}
@@ -305,9 +323,15 @@ func (s *SettingsStore) SaveLoyalty(ctx context.Context, cfg LoyaltyConfig) (Loy
 	if cfg.PointsMaxPct < 0 || cfg.PointsMaxPct > 100 {
 		return LoyaltyConfig{}, platform.UserErr("单笔积分最高抵扣比例需在 0% 到 100% 之间")
 	}
+	if len(cfg.RechargePresets) > MaxRechargePresetCount {
+		return LoyaltyConfig{}, platform.UserErrf("快捷充值档位最多设置 %d 个", MaxRechargePresetCount)
+	}
 	for _, p := range cfg.RechargePresets {
-		if p.PayCents <= 0 || p.BonusCents < 0 {
-			return LoyaltyConfig{}, platform.UserErr("充值档位的实充金额必须大于 0，赠金不能为负")
+		if p.PayCents <= 0 || p.PayCents > MaxRechargePresetCents {
+			return LoyaltyConfig{}, platform.UserErr("充值档位的实充金额需在 ¥0.01 到 ¥100,000 之间")
+		}
+		if p.BonusCents < 0 || p.BonusCents > MaxRechargePresetCents {
+			return LoyaltyConfig{}, platform.UserErr("充值档位的赠金需在 0 到 ¥100,000 之间")
 		}
 	}
 	norm := cfg.Normalized()

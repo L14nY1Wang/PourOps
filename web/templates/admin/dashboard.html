@@ -73,7 +73,7 @@
     <div class="pos-figure"><span>支付笔数</span><strong>{{.POS.Payments}}</strong></div>
     <div class="pos-figure"><span>客单价</span><strong>{{.POS.AverageText}}</strong></div>
   </div>
-  {{if .POS.Orders}}
+  {{if or .POS.Orders .POS.Payments}}
   <div class="pos-chart"><canvas id="posHoursChart" role="img" aria-label="POS 分时段实收与支付笔数图，数据表见下方">POS 分时段数据见下方表格。</canvas></div>
   <details class="overview-data">
     <summary>查看分时段数据表</summary>
@@ -98,7 +98,7 @@
   <div class="pos-figures">
     <div class="pos-figure"><span>周期现金总流入</span><strong>{{.Loyalty.TotalCashInflowText}}</strong><small class="text-muted">POS外部 {{.Loyalty.ExternalReceivedText}} + 储值 {{.Loyalty.RechargeCashText}} + 售卡 {{.Loyalty.PassSalesCashText}}</small></div>
     <div class="pos-figure"><span>优惠让利 / 月卡</span><strong>{{.Loyalty.DiscountTotalText}}</strong><small class="text-muted">月卡核销 {{.Loyalty.PassCupsRedeemed}} 杯（省 {{.Loyalty.PassSavedText}}）</small></div>
-    <div class="pos-figure"><span>储值充消情况</span><strong>{{.Loyalty.RechargeCashText}}</strong><small class="text-muted">赠金 {{.Loyalty.RechargeBonusText}} · 储值消费 {{.Loyalty.BalanceConsumedText}}</small></div>
+    <div class="pos-figure"><span>储值充消情况</span><strong>{{.Loyalty.RechargeCashText}}</strong><small class="text-muted">赠金 {{.Loyalty.RechargeBonusText}} · 储值消费 {{.Loyalty.BalanceConsumedText}}{{if ne .Loyalty.BalanceAdjustCents 0}} · 调账 {{.Loyalty.BalanceAdjustText}}{{end}}</small></div>
     {{if or (gt .Loyalty.FreeFlowRevenueCents 0) (gt .Loyalty.FreeFlowCups 0)}}
     <div class="pos-figure"><span>畅饮实收 / 出杯</span><strong>{{.Loyalty.FreeFlowRevenueText}}</strong><small class="text-muted">畅饮记账 {{.Loyalty.FreeFlowCups}} 杯</small></div>
     {{end}}

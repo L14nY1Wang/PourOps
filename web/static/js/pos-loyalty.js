@@ -16,6 +16,8 @@
       const p = m.active_pass;
       if (p.benefit_type === 'discount') {
         parts.push(`${p.plan_name} (${p.discount_text})`);
+      } else if (p.benefit_type === 'hybrid') {
+        parts.push(`${p.plan_name} · 今日剩 ${p.remaining_today} 杯 / ${p.discount_text}`);
       } else {
         parts.push(`${p.plan_name} · 今日剩 ${p.remaining_today} 杯`);
       }
@@ -91,7 +93,9 @@
     const selGross = document.getElementById('sel-gross');
     const previewBadges = document.getElementById('preview-badges');
     const previewErr = document.getElementById('preview-err');
+    const memberBarErr = document.getElementById('member-bar-err');
     const expInput = document.getElementById('expected-total-cents');
+    const expExtInput = document.getElementById('expected-external-cents');
     const payBtn = document.getElementById('pay-btn');
 
     let currentMember = null;
@@ -108,6 +112,7 @@
     let searchSeq = 0;
     let searchCtrl = null;
     let searchTimer = null;
+    let bindSeq = 0;
 
     function selectedMethod() {
       const checked = form.querySelector('input[name="method"]:checked');
@@ -155,9 +160,13 @@
           if (autoCheckPass) usePassCheck.checked = usable;
           if (!usable) usePassCheck.checked = false;
           if (passMetaEl && pass) {
-            passMetaEl.textContent = pass.benefit_type === 'discount'
-              ? `${pass.plan_name}（${pass.discount_text}）`
-              : `${pass.plan_name} · 今日剩 ${pass.remaining_today} 杯`;
+            if (pass.benefit_type === 'discount') {
+              passMetaEl.textContent = `${pass.plan_name}（${pass.discount_text}）`;
+            } else if (pass.benefit_type === 'hybrid') {
+              passMetaEl.textContent = `${pass.plan_name} · 今日剩 ${pass.remaining_today} 杯 / ${pass.discount_text}`;
+            } else {
+              passMetaEl.textContent = `${pass.plan_name} · 今日剩 ${pass.remaining_today} 杯`;
+            }
           }
         }
         if (pointsRow && usePointsCheck) {
@@ -190,6 +199,14 @@
       if (balRadio) balRadio.disabled = !hasMember;
     }
 
+    function renderMemberError(msg) {
+      const target = memberBarErr || previewErr;
+      if (target) {
+        target.hidden = !msg;
+        target.textContent = msg || '';
+      }
+    }
+
     function renderPreview(pricing) {
       if (!pricing) return;
       if (previewErr) {
@@ -198,6 +215,7 @@
       }
       if (selTotal) selTotal.textContent = money(pricing.amount_cents);
       if (expInput) expInput.value = String(pricing.amount_cents);
+      if (expExtInput) expExtInput.value = String(pricing.external_paid_cents != null ? pricing.external_paid_cents : pricing.amount_cents);
       if (selGross) {
         if (pricing.discount_cents > 0) {
           selGross.hidden = false;
@@ -235,13 +253,20 @@
         previewErr.hidden = !msg;
         previewErr.textContent = msg || '';
       }
-      if (payBtn && msg) payBtn.disabled = true;
+      if (msg) {
+        if (selGross) selGross.hidden = true;
+        if (previewBadges) previewBadges.replaceChildren();
+        if (payBtn) payBtn.disabled = true;
+      }
     }
 
     async function runPreview() {
       const checkedBoxes = Array.from(form.querySelectorAll('input[name="items"]:checked'));
       if (checkedBoxes.length === 0) {
+        previewSeq++;
         if (previewCtrl) previewCtrl.abort();
+        if (expInput) expInput.value = '0';
+        if (expExtInput) expExtInput.value = '0';
         if (selGross) selGross.hidden = true;
         if (previewBadges) previewBadges.replaceChildren();
         renderPreviewError('');
@@ -251,6 +276,10 @@
       const seq = ++previewSeq;
       if (previewCtrl) previewCtrl.abort();
       previewCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      if (payBtn) {
+        payBtn.disabled = true;
+        payBtn.textContent = '算价中…';
+      }
 
       syncPassIdInput();
       const body = new URLSearchParams();
@@ -289,12 +318,18 @@
         renderPreview(data.pricing);
       } catch (err) {
         if (err && err.name === 'AbortError') return;
+        if (seq !== previewSeq) return;
         renderPreviewError('算价请求失败，请检查网络后重试');
       }
     }
 
     function schedulePreview(delay = 50) {
       if (previewTimer) clearTimeout(previewTimer);
+      const checkedCount = form.querySelectorAll('input[name="items"]:checked').length;
+      if (checkedCount > 0 && payBtn) {
+        payBtn.disabled = true;
+        payBtn.textContent = '算价中…';
+      }
       previewTimer = setTimeout(runPreview, delay);
     }
 
@@ -307,6 +342,8 @@
     }
 
     async function bindMember(memberID) {
+      const seq = ++bindSeq;
+      renderMemberError('');
       const body = new URLSearchParams();
       body.set('member_id', memberID ? String(memberID) : '0');
       try {
@@ -320,8 +357,9 @@
           body: body.toString(),
         });
         const data = await readJSON(resp, '绑定会员失败');
+        if (seq !== bindSeq) return;
         if (!resp.ok || data.error) {
-          renderPreviewError(data.error || '绑定会员失败');
+          renderMemberError(data.error || '绑定会员失败');
           return;
         }
         currentMember = data.member || null;
@@ -330,7 +368,8 @@
         if (searchInput) searchInput.value = '';
         schedulePreview(0);
       } catch (err) {
-        renderPreviewError('网络错误或登录已失效，请刷新页面重试');
+        if (seq !== bindSeq) return;
+        renderMemberError('网络错误或登录已失效，请刷新页面重试');
       }
     }
 
@@ -365,10 +404,14 @@
         const q = searchInput.value.trim();
         if (searchTimer) clearTimeout(searchTimer);
         if (!q) {
+          searchSeq++;
+          if (searchCtrl) searchCtrl.abort();
           closeSearchMenu();
           return;
         }
         if (!hasEnoughQuery(q)) {
+          searchSeq++;
+          if (searchCtrl) searchCtrl.abort();
           renderSearchResults([], '请输入至少 4 位手机号/卡号，或 2 字以上姓名');
           return;
         }
@@ -385,11 +428,20 @@
             renderSearchResults(data.members || [], data.error || '');
           } catch (err) {
             if (err && err.name === 'AbortError') return;
+            if (seq !== searchSeq) return;
+            renderSearchResults([], '检索会员失败，请检查网络后重试');
           }
         }, 180);
       });
       searchInput.addEventListener('keydown', ev => {
         if (ev.key === 'Escape') closeSearchMenu();
+      });
+      document.addEventListener('pointerdown', ev => {
+        if (!searchMenu || searchMenu.hidden) return;
+        if (memberSearchBox && typeof memberSearchBox.contains === 'function' && memberSearchBox.contains(ev.target)) {
+          return;
+        }
+        closeSearchMenu();
       });
     }
 
@@ -465,7 +517,16 @@
     }
     form.addEventListener('submit', syncPassIdInput);
 
-    [usePassCheck, usePointsCheck, useBalanceCheck, customKind, customScope].forEach(el => {
+    if (useBalanceCheck) {
+      useBalanceCheck.addEventListener('change', () => {
+        if (useBalanceCheck.checked && selectedMethod() === 'balance') {
+          const qrRadio = form.querySelector('input[name="method"][value="qr"]');
+          if (qrRadio) qrRadio.checked = true;
+        }
+        schedulePreview(0);
+      });
+    }
+    [usePassCheck, usePointsCheck, customKind, customScope].forEach(el => {
       if (el) el.addEventListener('change', () => schedulePreview(0));
     });
     [customValue, discountNote].forEach(el => {
@@ -509,7 +570,12 @@
         if (passFields) passFields.hidden = mode === 'recharge';
 
         const balOpt = passMethodSelect ? passMethodSelect.querySelector('option[value="balance"]') : null;
-        if (balOpt) balOpt.disabled = mode === 'quick' || !currentMember;
+        if (balOpt) {
+          balOpt.disabled = mode === 'quick' || !currentMember;
+          if (balOpt.disabled && passMethodSelect.value === 'balance') {
+            passMethodSelect.value = 'qr';
+          }
+        }
 
         if (mode === 'quick') {
           if (modalTitle) modalTitle.textContent = '快捷会员建档 / 开卡';
@@ -541,12 +607,21 @@
           else modal.removeAttribute('open');
         });
       });
-      modal.querySelectorAll('[data-preset-pay]').forEach(btn => {
+      const presetBtns = Array.from(modal.querySelectorAll('[data-preset-pay]'));
+      presetBtns.forEach(btn => {
         btn.addEventListener('click', () => {
           if (payAmtInput) payAmtInput.value = btn.dataset.presetPay || '';
           if (bonusAmtInput) bonusAmtInput.value = btn.dataset.presetBonus || '0';
         });
       });
+      if (payAmtInput && bonusAmtInput) {
+        payAmtInput.addEventListener('input', () => {
+          if (!bonusAmtInput.readOnly) return;
+          const v = payAmtInput.value.trim();
+          const matched = presetBtns.find(b => (b.dataset.presetPay || '').trim() === v);
+          bonusAmtInput.value = matched ? (matched.dataset.presetBonus || '0') : '0';
+        });
+      }
 
       if (modalForm) {
         modalForm.addEventListener('submit', async ev => {
@@ -591,28 +666,6 @@
             });
             const data = await readJSON(resp, '操作失败，请重试');
             if (!resp.ok || data.error) {
-              if (data.member) {
-                currentMember = data.member;
-                syncMemberUI(true);
-                schedulePreview(0);
-                if (mode === 'quick') {
-                  if (quickFields) quickFields.hidden = true;
-                  if (modalIdemInput) modalIdemInput.value = newIdemKey();
-                  const hasRecharge = Boolean(payAmtInput && payAmtInput.value.trim());
-                  if (!hasRecharge && passPlanSelect && passPlanSelect.value) {
-                    if (modalModeInput) modalModeInput.value = 'pass';
-                    if (modalTitle) modalTitle.textContent = `办理/续费月卡 · ${currentMember.name}`;
-                    if (modalSubmitBtn) modalSubmitBtn.textContent = '确认办理月卡';
-                    if (rechargeFields) rechargeFields.hidden = true;
-                    if (passFields) passFields.hidden = false;
-                  } else {
-                    if (modalModeInput) modalModeInput.value = 'recharge';
-                    if (modalTitle) modalTitle.textContent = `储值充值 · ${currentMember.name}`;
-                    if (modalSubmitBtn) modalSubmitBtn.textContent = '确认充值';
-                    if (passFields) passFields.hidden = true;
-                  }
-                }
-              }
               if (modalErr) {
                 modalErr.hidden = false;
                 modalErr.textContent = data.error || '操作失败，请重试';

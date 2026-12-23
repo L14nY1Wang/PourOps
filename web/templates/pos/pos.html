@@ -292,12 +292,16 @@
   .chip-btn.is-active{background:var(--cobalt-soft);border-color:var(--cobalt);color:var(--cobalt-ink)}
   .method-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.35rem}
   .method-pill{
-    position:relative;display:flex;align-items:center;justify-content:center;min-height:34px;border:1px solid var(--line);
-    border-radius:var(--r-sm);background:var(--card);font-size:.75rem;font-weight:650;color:var(--ink-2);cursor:pointer;
+    position:relative;display:flex;cursor:pointer;
   }
   .method-pill input{position:absolute;opacity:0;pointer-events:none}
-  .method-pill:has(input:checked){background:var(--cobalt-soft);border-color:var(--cobalt);color:var(--cobalt-ink)}
-  .method-pill:has(input:disabled){opacity:.42;cursor:not-allowed}
+  .method-pill span{
+    width:100%;display:flex;align-items:center;justify-content:center;min-height:34px;border:1px solid var(--line);
+    border-radius:var(--r-sm);background:var(--card);font-size:.75rem;font-weight:650;color:var(--ink-2);
+  }
+  .method-pill input:checked + span{background:var(--cobalt-soft);border-color:var(--cobalt);color:var(--cobalt-ink)}
+  .method-pill input:focus-visible + span{outline:2px solid var(--cobalt);outline-offset:1px}
+  .method-pill input:disabled + span{opacity:.42;cursor:not-allowed}
   .loyalty-check{display:flex;align-items:center;justify-content:space-between;gap:.45rem;font-size:.78rem;color:var(--ink)}
   .loyalty-check label{display:flex;align-items:center;gap:.42rem;font-weight:650;cursor:pointer}
   .loyalty-check span{font-size:.72rem;color:var(--ink-3)}
@@ -607,6 +611,7 @@
               <button class="mini" type="button" data-open-member-modal="pass">办/续月卡</button>
             </div>
           </div>
+          <p class="preview-err" id="member-bar-err" role="alert" hidden></p>
         </section>
 
         {{if .Order.FreeFlow}}
@@ -653,7 +658,7 @@
                 <option value="other">其他</option>
               </select>
             </div>
-            <input type="text" name="note" maxlength="200" placeholder="畅饮备注（选填）">
+            <input type="text" name="note" maxlength="200" placeholder="畅饮备注（选填）" aria-label="畅饮备注">
             <button class="btn primary small block" type="submit" id="ff-start-submit">收款开通单人畅饮</button>
           </form>
         </section>
@@ -662,6 +667,7 @@
         <form method="post" action="/pos/order/{{.Order.ID}}/pay" id="pay-form">
           <input type="hidden" name="idempotency_key" value="{{.PayToken}}">
           <input type="hidden" name="expected_total_cents" id="expected-total-cents" value="">
+          <input type="hidden" name="expected_external_cents" id="expected-external-cents" value="">
           <input type="hidden" name="member_id" id="member-id-input" value="{{if .Order.Member}}{{.Order.Member.ID}}{{end}}">
           <input type="hidden" name="pass_id" id="pass-id-input" value="">
           <input type="hidden" name="discount_rule_id" id="discount-rule-input" value="">
@@ -705,7 +711,7 @@
             <summary>已付 {{len .Order.Paid}} 行 · 已锁定，不能改量</summary>
             <ul>
               {{range .Order.Paid}}
-              <li><span class="p-name">{{.Name}}</span><span>{{.QtyText}}</span><span class="p-amount">{{.NetAmountText}}</span></li>
+              <li><span class="p-name">{{.Name}}</span><span>{{.Detail}}</span><span>{{.QtyText}}</span><span class="p-amount">{{.NetAmountText}}</span></li>
               {{end}}
             </ul>
             <p class="paid-note">这些行已经结过账，不会再计入下面的小计。</p>
@@ -743,7 +749,7 @@
                       <option value="percent">按折率（如 8.5 折）</option>
                       <option value="fixed">按立减（元）</option>
                     </select>
-                    <input type="text" name="custom_discount_value" id="custom-discount-value" inputmode="decimal" placeholder="8.5 或 20">
+                    <input type="text" name="custom_discount_value" id="custom-discount-value" inputmode="decimal" placeholder="8.5 或 20" aria-label="自定义折扣数值">
                     <select name="custom_discount_scope" id="custom-discount-scope" aria-label="自定义适用范围">
                       <option value="all">全场商品</option>
                       <option value="beer">仅桶装</option>
@@ -752,7 +758,7 @@
                   </div>
                 </div>
                 {{end}}
-                <input class="loyalty-note-input" type="text" name="discount_note" id="discount-note" maxlength="200" placeholder="优惠备注（如老客抹零/老板请客）">
+                <input class="loyalty-note-input" type="text" name="discount_note" id="discount-note" maxlength="200" placeholder="优惠备注（如老客抹零/老板请客）" aria-label="优惠备注">
               </div>
 
               <div class="loyalty-check" id="loyalty-points-row" hidden>
@@ -777,7 +783,7 @@
             </div>
 
             <div class="preview-badges" id="preview-badges"></div>
-            <p class="preview-err" id="preview-err" hidden></p>
+            <p class="preview-err" id="preview-err" role="alert" hidden></p>
             <div class="dock-sum" aria-live="polite">
               <span class="dock-label">已选 <b id="sel-count">0</b> 行</span>
               <span class="dock-gross" id="sel-gross" hidden></span>
@@ -1018,9 +1024,11 @@
           });
           count.textContent = String(n);
           const expInput = document.getElementById('expected-total-cents');
+          const expExtInput = document.getElementById('expected-external-cents');
           if (n === 0 || !window.PourOpsPosLoyalty) {
             out.textContent = formatMoney(cents);
             if (expInput) expInput.value = String(cents);
+            if (expExtInput) expExtInput.value = String(cents);
             if (pay) {
               pay.disabled = n === 0;
               pay.textContent = n === 0 ? '先勾选要结的行' : '结账所选 · ' + formatMoney(cents);
@@ -1123,7 +1131,7 @@
       <button class="mini" type="button" data-close-member-modal>关闭</button>
     </div>
     <div class="pos-modal-body">
-      <p class="preview-err" id="member-modal-err" hidden></p>
+      <p class="preview-err" id="member-modal-err" role="alert" hidden></p>
 
       <div id="modal-quick-fields" class="pos-modal-grid">
         <div class="pos-modal-field">
@@ -1184,6 +1192,7 @@
             <option value="qr">扫码</option>
             <option value="cash">现金</option>
             <option value="card">刷卡</option>
+            <option value="other">其他</option>
             <option value="balance">会员储值扣款</option>
           </select>
         </div>
