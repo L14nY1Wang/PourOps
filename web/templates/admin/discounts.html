@@ -20,7 +20,7 @@
         {{range .Rules}}
           <tr>
             <td><strong>{{.Name}}</strong></td>
-            <td>{{.Summary}}</td>
+            <td>{{.Summary}}{{if .OncePerOrder}} <span class="badge bg-warning text-dark">每单限1次</span>{{end}}</td>
             <td>{{.ScopeText}}</td>
             <td class="mono-num">{{if .IsFreeFlow}}<span class="badge bg-info text-dark">单人·当日07:00截止</span>{{else if gt .MinAmountCents 0}}满 {{.MinInput}} 元{{else}}无{{end}}</td>
             <td>{{if .AllowStaff}}<span class="badge bg-success">允许</span>{{else}}<span class="badge bg-secondary">仅店长/BOSS</span>{{end}}</td>
@@ -39,8 +39,9 @@
                   data-sort="{{.SortOrder}}"
                   data-staff="{{if .AllowStaff}}1{{else}}0{{end}}"
                   data-stack="{{if .StackWithMember}}1{{else}}0{{end}}"
+                  data-once="{{if .OncePerOrder}}1{{else}}0{{end}}"
                   data-active="{{if .Active}}1{{else}}0{{end}}">编辑</button>
-                <form class="inline-form" method="post" action="/admin/discounts/rules/{{.ID}}/delete" onsubmit="return confirm('删除折扣「{{.Name}}」？已结历史订单不受影响。')">
+                <form class="inline-form" method="post" action="/admin/discounts/rules/{{.ID}}/delete" data-confirm="删除折扣「{{.Name}}」？已结历史订单不受影响。">
                   <button class="button button--danger-soft button--sm" type="submit">删除</button>
                 </form>
               </div>
@@ -110,6 +111,10 @@
         </div>
         <div class="editor-field editor-checkbox">
           <label class="label" for="rl-stack"><input class="form-check-input" type="checkbox" id="rl-stack" name="stack_with_member" value="1"> 抹零时可叠加在会员折后</label>
+        </div>
+        <div class="editor-field editor-checkbox">
+          <input type="hidden" name="once_per_order_present" value="1">
+          <label class="label" for="rl-once"><input class="form-check-input" type="checkbox" id="rl-once" name="once_per_order" value="1"> 每单限用一次（拆单结账仅首次生效）</label>
         </div>
         <div class="editor-field editor-checkbox">
           <input type="hidden" name="active_present" value="1">
@@ -270,6 +275,7 @@
         setVal('rl-sort', btn.dataset.sort);
         setChk('rl-staff', btn.dataset.staff === '1');
         setChk('rl-stack', btn.dataset.stack === '1');
+        setChk('rl-once', btn.dataset.once === '1');
         setChk('rl-active', btn.dataset.active === '1');
         rf.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });

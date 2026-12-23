@@ -86,7 +86,7 @@
           <h2><i class="bi bi-tags" aria-hidden="true"></i>酒款分类管理</h2>
           <span>作用于进货/编辑下拉与自动检索匹配（至少保留 1 个；删除不影响已有酒款记录）</span>
         </div>
-        <form method="post" action="/admin/settings/categories/reset" class="m-0" onsubmit="return confirm('将酒款分类恢复为系统默认列表（IPA、拉格、皮尔森、小麦、酸小麦、酸艾尔、果泥、西打、世涛）？')">
+        <form method="post" action="/admin/settings/categories/reset" class="m-0" data-confirm="将酒款分类恢复为系统默认列表（IPA、拉格、皮尔森、小麦、酸小麦、酸艾尔、果泥、西打、世涛）？">
           <button class="button button--secondary button--sm" type="submit"><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>恢复默认分类</button>
         </form>
       </div>
@@ -119,9 +119,14 @@
       <div class="form-section-head d-flex flex-wrap align-items-center justify-content-between gap-2">
         <div>
           <h2><i class="bi bi-file-earmark-zip" aria-hidden="true"></i>历史酒单导入与导出</h2>
-          <span>当前已沉淀 <strong>{{.CatalogTotal}}</strong> 款历史酒款；导出为自包含的 <code>.zip</code> 压缩包（含 <code>catalog.json</code> 与本地酒标图片），不单独展示历史酒单列表</span>
+          <span>当前已沉淀 <strong>{{.CatalogTotal}}</strong> 款历史酒款；默认导出自包含 <code>.zip</code> 压缩包（含 <code>catalog.json</code> 与本地酒标），亦支持纯文本备份或在管理页检索清理</span>
         </div>
-        <a class="button button--secondary" href="/admin/settings/catalog/export"><i class="bi bi-download" aria-hidden="true"></i>导出酒单压缩包 (.zip)</a>
+        <div class="d-flex flex-wrap gap-2">
+          <a class="button button--secondary button--sm" href="/admin/catalog"><i class="bi bi-journal-bookmark" aria-hidden="true"></i>管理历史酒单</a>
+          <a class="button button--secondary button--sm" href="/admin/settings/catalog/export?format=json"><i class="bi bi-filetype-json" aria-hidden="true"></i>导出 JSON</a>
+          <a class="button button--secondary button--sm" href="/admin/settings/catalog/export?format=csv"><i class="bi bi-filetype-csv" aria-hidden="true"></i>导出 CSV</a>
+          <a class="button button--secondary" href="/admin/settings/catalog/export"><i class="bi bi-download" aria-hidden="true"></i>导出酒单压缩包 (.zip)</a>
+        </div>
       </div>
 
       <form class="catalog-import-form" method="post" action="/admin/settings/catalog/import" enctype="multipart/form-data">
@@ -159,8 +164,8 @@
         <div class="editor-grid">
           <div class="editor-field editor-wide">
             <label class="label" for="webhook_url">Webhook 接收地址（URL）</label>
-            <input class="form-control" type="url" id="webhook_url" name="webhook_url" value="{{.Settings.WebhookURL}}" placeholder="https://example.com/bar-webhook 或 http://100.64.x.x:9000/hook">
-            <div class="description">支持 http:// 或 https://；留空则关闭 Webhook 投递</div>
+            <input class="form-control" type="url" id="webhook_url" name="webhook_url" value="{{.Settings.WebhookURL}}" placeholder="https://hooks.example.com/pourops">
+            <div class="description">支持公网 http:// 或 https:// 地址（系统自动屏蔽内网/回环网段）；留空则关闭 Webhook 投递</div>
           </div>
           <div class="editor-field editor-wide">
             <label class="label" for="webhook_secret">签名密钥（Secret）{{if .HasSecret}}<span class="badge bg-success ms-1">已配置</span>{{end}}</label>

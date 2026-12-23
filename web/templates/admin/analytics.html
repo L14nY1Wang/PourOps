@@ -32,12 +32,15 @@
     <div class="stat-top"><span>区间营业额</span><i class="bi bi-cash-coin" aria-hidden="true"></i></div>
     <strong class="stat-value">{{.Sales.Current.RevenueText}}</strong>
     <div class="stat-meta">销量 {{.Sales.Current.Qty}} 杯/件 · 上期 {{.Sales.Previous.RevenueText}} · 环比 <strong>{{.Sales.RevenueChangeText}}</strong></div>
+    {{if or (gt .Sales.PassRecognizedCents 0) (gt .Sales.BonusDiscountCents 0)}}
+    <div class="stat-meta">{{if gt .Sales.PassRecognizedCents 0}}含月卡核销折算 <strong>{{.Sales.PassRecognizedText}}</strong>{{end}}{{if and (gt .Sales.PassRecognizedCents 0) (gt .Sales.BonusDiscountCents 0)}} · {{end}}{{if gt .Sales.BonusDiscountCents 0}}已扣赠金折让 <strong>-{{.Sales.BonusDiscountText}}</strong>{{end}}</div>
+    {{end}}
   </div>
   <div class="card stat-card">
     <div class="stat-top"><span>区间毛利</span><i class="bi bi-graph-up-arrow stat-icon--success" aria-hidden="true"></i></div>
     <strong class="stat-value">{{.Sales.Current.ProfitText}}</strong>
-    <div class="stat-meta">成本 {{.Sales.Current.CostText}} · 毛利率 {{.Sales.Current.MarginText}} · 环比 <strong>{{.Sales.ProfitChangeText}}</strong>{{if gt .Sales.FinishedWasteCost 0}} · 含结桶损耗 {{.Sales.FinishedWasteCostText}}{{end}}</div>
-    {{if gt .Sales.UncostedRevenue 0}}<div class="stat-meta text-warning">含 {{.Sales.UncostedRevenueText}} 未填成本售出，毛利率偏高仅供参考</div>{{end}}
+    <div class="stat-meta">成本 {{.Sales.Current.CostText}} · 毛利率 {{.Sales.Current.MarginText}} · 环比 <strong>{{.Sales.ProfitChangeText}}</strong>{{if ne .Sales.FinishedWasteCost 0}} · 含结桶调账 {{.Sales.FinishedWasteCostText}}{{end}}</div>
+    {{if .Sales.HasUncosted}}<div class="stat-meta text-warning">含 {{if gt .Sales.UncostedCups 0}}{{.Sales.UncostedCups}} 杯未填成本出酒{{end}}{{if and (gt .Sales.UncostedCups 0) (gt .Sales.UncostedRevenue 0)}}（{{.Sales.UncostedRevenueText}}）{{else if gt .Sales.UncostedRevenue 0}}{{.Sales.UncostedRevenueText}} 未填成本售出{{end}}，毛利率偏高仅供参考</div>{{end}}
   </div>
   <div class="card stat-card">
     <div class="stat-top"><span>日均营业额</span><i class="bi bi-calendar2-week stat-icon--amber" aria-hidden="true"></i></div>
@@ -141,6 +144,200 @@
   {{end}}
 </section>
 
+<section class="card keg-panel analytics-campaign-card" aria-labelledby="campaign-title">
+  <div class="panel-heading">
+    <div>
+      <h2 id="campaign-title">具体活动营收与盈亏</h2>
+      <p>按月卡方案、单人畅饮活动、折扣规则与储值赠金专项核算真实折算营收、桶装/零售成本与净毛利</p>
+    </div>
+    <span class="panel-period">{{template "periodLabel" .}}</span>
+  </div>
+  {{with .Campaign}}
+  {{if .HasData}}
+  <div class="pos-figures mb-3">
+    <div class="pos-figure">
+      <span>活动确认营收</span>
+      <strong>{{.TotalRecognizedText}}</strong>
+      <small class="text-muted">含月卡折算、过期结转、畅饮与折扣折后实收</small>
+    </div>
+    <div class="pos-figure">
+      <span>活动关联成本</span>
+      <strong>{{.TotalCostText}}</strong>
+      <small class="text-muted">按真实桶装与零售出库成本核算</small>
+    </div>
+    <div class="pos-figure">
+      <span>活动净毛利</span>
+      <strong class="{{if ge .TotalProfitCents 0}}text-success{{else}}text-danger{{end}}">{{.TotalProfitText}}</strong>
+      <small class="text-muted">综合毛利率 {{.TotalMarginText}}</small>
+    </div>
+    <div class="pos-figure">
+      <span>月卡结转 / 未履约负债</span>
+      <strong>{{.TotalPassDeferredLiabilityText}}</strong>
+      <small class="text-muted">期内到期结转 {{.TotalPassBreakageText}}</small>
+    </div>
+  </div>
+
+  <div class="mt-3">
+    <h3 class="h6 mb-2">1. 月卡方案明细</h3>
+    {{if .PassPlans}}
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0">
+        <thead class="table-light">
+          <tr>
+            <th scope="col">方案名</th>
+            <th scope="col">类型</th>
+            <th class="num" scope="col">售卡数</th>
+            <th class="num" scope="col">售卡实收</th>
+            <th class="num" scope="col">退卡额</th>
+            <th class="num" scope="col">核销杯数</th>
+            <th class="num" scope="col">折算营收</th>
+            <th class="num" scope="col">过期结转</th>
+            <th class="num" scope="col">桶装成本</th>
+            <th class="num" scope="col">净毛利</th>
+            <th class="num" scope="col">毛利率</th>
+            <th class="num" scope="col">未履约负债</th>
+          </tr>
+        </thead>
+        <tbody>
+        {{range .PassPlans}}
+          <tr>
+            <td><strong>{{.PlanName}}</strong></td>
+            <td><span class="badge bg-light text-dark">{{.BenefitTypeLabel}}</span></td>
+            <td class="num mono-num">{{.IssuedCount}}</td>
+            <td class="num mono-num">{{.SalesCashText}}</td>
+            <td class="num mono-num{{if gt .RefundedCents 0}} text-danger{{else}} text-muted{{end}}">{{.RefundedText}}</td>
+            <td class="num mono-num">{{.RedeemedCups}}</td>
+            <td class="num mono-num">{{.RecognizedText}}</td>
+            <td class="num mono-num text-muted">{{.BreakageText}}</td>
+            <td class="num mono-num text-muted">{{.PourCostText}}</td>
+            <td class="num mono-num"><strong class="{{if ge .NetProfitCents 0}}text-success{{else}}text-danger{{end}}">{{.NetProfitText}}</strong></td>
+            <td class="num mono-num">{{.MarginText}}</td>
+            <td class="num mono-num text-muted">{{.DeferredLiabilityText}}</td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="text-muted small mb-0">所选时间内暂无月卡售卖、核销或递延余额记录。</p>
+    {{end}}
+  </div>
+
+  <div class="mt-4 pt-3 border-top">
+    <h3 class="h6 mb-2">2. 单人畅饮活动明细</h3>
+    {{if .FreeFlows}}
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0">
+        <thead class="table-light">
+          <tr>
+            <th scope="col">活动名</th>
+            <th class="num" scope="col">开通人次</th>
+            <th class="num" scope="col">实收</th>
+            <th class="num" scope="col">喝掉杯数 / 毫升</th>
+            <th class="num" scope="col">人均杯数</th>
+            <th class="num" scope="col">真实桶装成本</th>
+            <th class="num" scope="col">净毛利</th>
+            <th class="num" scope="col">毛利率</th>
+          </tr>
+        </thead>
+        <tbody>
+        {{range .FreeFlows}}
+          <tr>
+            <td><strong>{{.RuleName}}</strong></td>
+            <td class="num mono-num">{{.Sessions}}</td>
+            <td class="num mono-num">{{.RevenueText}}</td>
+            <td class="num mono-num">{{.Cups}} 杯 / {{.MLText}}</td>
+            <td class="num mono-num">{{.AvgCupsText}}</td>
+            <td class="num mono-num text-muted">{{.PourCostText}}</td>
+            <td class="num mono-num"><strong class="{{if ge .NetProfitCents 0}}text-success{{else}}text-danger{{end}}">{{.NetProfitText}}</strong></td>
+            <td class="num mono-num">{{.MarginText}}</td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="text-muted small mb-0">所选时间内暂无单人畅饮活动记录。</p>
+    {{end}}
+  </div>
+
+  <div class="mt-4 pt-3 border-top">
+    <h3 class="h6 mb-2">3. 折扣规则活动明细</h3>
+    {{if .Discounts}}
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0">
+        <thead class="table-light">
+          <tr>
+            <th scope="col">规则名</th>
+            <th scope="col">类型</th>
+            <th class="num" scope="col">使用笔数</th>
+            <th class="num" scope="col">原价</th>
+            <th class="num" scope="col">折让额</th>
+            <th class="num" scope="col">折后实收</th>
+            <th class="num" scope="col">关联成本</th>
+            <th class="num" scope="col">净毛利</th>
+            <th class="num" scope="col">毛利率</th>
+          </tr>
+        </thead>
+        <tbody>
+        {{range .Discounts}}
+          <tr>
+            <td><strong>{{.RuleName}}</strong></td>
+            <td><span class="badge bg-light text-dark">{{.KindLabel}}</span></td>
+            <td class="num mono-num">{{.UseCount}}</td>
+            <td class="num mono-num text-muted">{{.GrossText}}</td>
+            <td class="num mono-num text-danger">-{{.DiscountText}}</td>
+            <td class="num mono-num">{{.NetRevenueText}}</td>
+            <td class="num mono-num text-muted">{{.CostText}}</td>
+            <td class="num mono-num"><strong class="{{if ge .NetProfitCents 0}}text-success{{else}}text-danger{{end}}">{{.NetProfitText}}</strong></td>
+            <td class="num mono-num">{{.MarginText}}</td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="text-muted small mb-0">所选时间内暂无预设折扣规则使用记录。</p>
+    {{end}}
+  </div>
+
+  <div class="mt-4 pt-3 border-top">
+    <h3 class="h6 mb-2">4. 储值与赠金专项</h3>
+    {{with .StoredValue}}
+    {{if .HasData}}
+    <div class="pos-figures">
+      <div class="pos-figure">
+        <span>充值笔数 / 实充本金</span>
+        <strong>{{.RechargeCashText}}</strong>
+        <small class="text-muted">共 {{.RechargeCount}} 笔充值</small>
+      </div>
+      <div class="pos-figure">
+        <span>赠金发放</span>
+        <strong>{{.BonusGrantedText}}</strong>
+        <small class="text-muted">期内随充值赠送</small>
+      </div>
+      <div class="pos-figure">
+        <span>本金消耗营收 / 赠金折让</span>
+        <strong>{{.PrincipalConsumedText}}</strong>
+        <small class="text-muted">赠金营销折让 -{{.BonusConsumedText}}（合计消耗 {{.TotalConsumedText}}）</small>
+      </div>
+      <div class="pos-figure">
+        <span>当前本金负债 / 剩余赠金</span>
+        <strong>{{.CurrentPrincipalLiabilityText}}</strong>
+        <small class="text-muted">当前剩余赠金 {{.CurrentBonusBalanceText}}</small>
+      </div>
+    </div>
+    {{else}}
+    <p class="text-muted small mb-0">所选时间内暂无储值充值、消耗或余额数据。</p>
+    {{end}}
+    {{end}}
+  </div>
+  {{else}}
+  <div class="empty-state"><i class="bi bi-award" aria-hidden="true"></i><p>所选时间内暂无月卡、畅饮、折扣或储值活动数据</p></div>
+  {{end}}
+  {{end}}
+</section>
+
 <section class="card keg-panel analytics-daily-card" aria-labelledby="daily-title">
   <div class="panel-heading">
     <div>
@@ -183,9 +380,10 @@
 <section class="card overview-notes" aria-labelledby="analytics-notes-title">
   <h2 id="analytics-notes-title"><i class="bi bi-info-circle" aria-hidden="true"></i>数据分析口径说明</h2>
   <ul>
-    <li>营业日统一按北京时间当日 07:00 至次日 07:00 划分，凌晨跨零点销售归入前一个营业日。</li>
-    <li>营业额统计含 POS 已结账销售与手工补录（桶装精酿 + 零售商品），按日分品类舍入至分并与顶部 KPI 完全对账。</li>
-    <li>桶装成本按实际售出毫升占整桶 100% 容量摊销；毛利＝营业额 − 商品成本，不是净利润。</li>
+    <li>营业日统一按北京时间当日 07:00 至次日 07:00 划分，凌晨跨零点销售归入前一个营业日；已退款/冲正支付与关联出库记录自动剔除。</li>
+    <li>权责发生营业额＝未作废桶装与零售实收 ＋ 畅饮实收 ＋ 月卡按核销杯数折算营收 − 储值赠金消耗折让；按日分品类舍入至分并与顶部 KPI 严格对账。</li>
+    <li>桶装成本按实际售出毫升占整桶 100% 容量摊销；下架结桶时产生的余量损耗、超容冲回或事后调账写入冻结分录，归属结桶/调账所在营业日，永不篡改历史营业日数据。毛利＝营业额 − 商品成本，不是净利润。</li>
+    <li>活动盈亏专项：免单/混合月卡按核销杯数折算营收、纯折扣卡按有效天数线性分摊，到期未核销余值在到期日结转；单人畅饮按活动关联出酒真实毫升核算成本；储值消费按本金/赠金比例拆分确认实收与营销折让。</li>
     <li>客户群分析按酒款分类（兼容旧分类并自动按风格补全）汇总桶装销量、均价与酒精度偏好，并联动 POS 已结账台位识别吧台与桌台客群差异。</li>
     <li>如需查看实时库存状态与分时段 POS 实收，请前往<a href="/admin/">经营概览</a>。</li>
   </ul>

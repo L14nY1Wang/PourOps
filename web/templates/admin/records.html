@@ -39,7 +39,7 @@
             <td><strong>{{.Label}}</strong>{{if .MemberName}}<div class="small text-muted">{{.MemberName}}</div>{{end}}</td>
             <td>{{.OpenedText}}</td>
             <td class="text-muted">{{.ClosedText}}</td>
-            <td class="num text-success">{{.PaidText}}</td>
+            <td class="num text-success">{{.PaidText}}{{if .HasRefund}}<div class="small text-danger">已退 {{.RefundedText}}</div>{{end}}</td>
             <td class="num{{if gt .Pending 0}} text-danger{{else}} text-muted{{end}}">{{.PendingText}}</td>
             <td class="num"><strong>{{.TotalText}}</strong>{{if .HasDiscount}}<div class="small text-muted">让利 -{{.DiscountText}}</div>{{end}}</td>
             <td><span class="badge {{if eq .Status "settled"}}bg-success{{else if eq .Status "partial"}}bg-warning{{else}}bg-secondary{{end}}">{{.StatusText}}</span></td>
@@ -90,6 +90,7 @@
       <div class="order-summary-box">
         <span>已收金额</span>
         <strong class="text-success">{{.PaidText}}</strong>
+        {{if .HasRefund}}<div class="small text-danger mt-1">含已退款/冲正 {{.RefundedText}}</div>{{end}}
       </div>
       <div class="order-summary-box">
         <span>待收金额</span>
@@ -123,10 +124,17 @@
 {{range $.Records.Checkouts}}
 <div class="card mt-3">
   <div class="checkout-card-head">
-    <span class="badge bg-success">已结 · {{.Payment.MethodText}}</span>
+    {{if .Payment.IsRefunded}}
+    <span class="badge bg-danger">已冲正 · {{.Payment.MethodLabel}}</span>
+    {{else}}
+    <span class="badge bg-success">已结 · {{.Payment.MethodLabel}}</span>
+    {{end}}
     <strong class="mono-num">结账 #{{.Payment.ID}}</strong>
     <span class="text-muted mono-num">{{.Payment.CreatedText}}</span>
     <span class="text-muted"><i class="bi bi-person me-1" aria-hidden="true"></i>{{.Payment.ActorText}}</span>
+    {{if .Payment.Provider}}<span class="badge bg-light text-dark border">{{.Payment.Provider}}</span>{{end}}
+    {{if .Payment.Reference}}<span class="text-muted small mono-num">流水 {{.Payment.Reference}}</span>{{end}}
+    {{if .Payment.IsRefunded}}<span class="badge bg-danger-subtle text-danger border border-danger-subtle">已退 {{.Payment.RefundedText}} · {{.Payment.RefundedAtText}}</span>{{end}}
     {{if .Payment.MemberName}}<span class="badge bg-info text-dark">{{.Payment.MemberName}}</span>{{end}}
     {{if .Payment.DiscountLabel}}<span class="badge bg-warning text-dark">{{.Payment.DiscountLabel}}</span>{{end}}
     {{if .Payment.DiscountNote}}<span class="text-muted small">备注：{{.Payment.DiscountNote}}</span>{{end}}
@@ -137,8 +145,16 @@
     {{if gt .Payment.PassCups 0}}<span class="text-muted small">月卡免{{.Payment.PassCups}}杯</span>{{end}}
     {{if or (gt .Payment.PointsSpent 0) (gt .Payment.PointsEarned 0)}}<span class="text-muted small">积分 {{if gt .Payment.PointsSpent 0}}-{{.Payment.PointsSpent}} {{end}}{{if gt .Payment.PointsEarned 0}}+{{.Payment.PointsEarned}}{{end}}</span>{{end}}
     <span class="text-muted">{{.Payment.Items}} 件</span>
-    <strong class="checkout-card-total">{{.Payment.AmountText}}</strong>
+    <strong class="checkout-card-total{{if .Payment.IsRefunded}} text-decoration-line-through text-muted{{end}}">{{.Payment.AmountText}}</strong>
   </div>
+  {{if .Payment.CanRefund}}
+  <div class="px-3 py-2 border-bottom bg-light-subtle">
+    <form class="d-flex flex-wrap gap-2 align-items-center justify-content-end" method="post" action="/admin/records/payment/{{.Payment.ID}}/refund" data-confirm="确认对结账 #{{.Payment.ID}}（{{.Payment.AmountText}}）发起全额退款/冲正？关联酒桶/零售库存、会员储值、积分与月卡核销将同步回退，操作不可撤销。">
+      <input class="form-control form-control-sm" style="max-width:260px" type="text" name="note" maxlength="200" placeholder="退款/冲正原因（选填）" aria-label="结账 #{{.Payment.ID}} 退款备注">
+      <button class="button button--danger-soft button--sm" type="submit"><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>退款 / 冲正</button>
+    </form>
+  </div>
+  {{end}}
   <div class="table-responsive">
     <table class="table table-hover mb-0 align-middle">
       <thead class="table-light">

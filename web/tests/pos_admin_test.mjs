@@ -118,6 +118,8 @@ function mkEl(tag = 'div', attrs = {}) {
   const payBtn = mkEl('button');
   const expInput = mkEl('input');
   const winListeners = new Map();
+  let nextTimerId = 1;
+  const posTimers = new Map();
   const byId = new Map([
     ['pay-form', form],
     ['sel-total', selTotal],
@@ -138,7 +140,13 @@ function mkEl(tag = 'div', attrs = {}) {
     },
     window: {
       addEventListener(ev, fn) { winListeners.set(ev, fn); },
-      setTimeout: fn => { fn(); return 1; },
+      setTimeout(fn, ms = 0) {
+        if (!ms) { fn(); return 0; }
+        const id = nextTimerId++;
+        posTimers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id) { posTimers.delete(id); },
     },
     sessionStorage: {
       getItem: k => ss.get(k) || null,
@@ -163,18 +171,47 @@ function mkEl(tag = 'div', attrs = {}) {
   assert.equal(selTotal.textContent, '¥ 75');
   assert.equal(expInput.value, '7500');
 
+  // 验证 #pay-form 内非提交输入框按 Enter 被拦截，避免误触发首行 .step /less
+  const noteInput = mkEl('input', { type: 'text', name: 'discount_note' });
+  const enterNoteEv = form.dispatch('keydown', { key: 'Enter', target: noteInput });
+  assert.equal(enterNoteEv.defaultPrevented, true, '#pay-form 内文本输入框按 Enter 必须被拦截');
+  const enterSubmitBtnEv = form.dispatch('keydown', { key: 'Enter', target: submitBtn });
+  assert.equal(enterSubmitBtnEv.defaultPrevented, false, '提交按钮本身按 Enter 不应被拦截');
+
+  // 验证防重复提交锁 + 10s 超时自动解锁兜底
   const ev1 = form.dispatch('submit');
   assert.equal(ev1.defaultPrevented, false);
   assert.equal(submitBtn.disabled, true, '防重复提交应在下次提交前禁用按钮');
+  assert.equal(posTimers.size, 1, '提交锁应注册 10s 自动解锁定时器');
+  const [unlockEntry] = Array.from(posTimers.values());
+  assert.equal(unlockEntry.ms, 10000);
   const ev2 = form.dispatch('submit');
   assert.equal(ev2.defaultPrevented, true, '重复提交应被拦截');
 
+  // 触发 10s 超时自动解锁
+  posTimers.clear();
+  unlockEntry.fn();
+  assert.equal(submitBtn.disabled, false, '10s 超时应自动解锁提交按钮');
+  assert.equal(form.dataset.posBusy, undefined);
+
+  // 再次提交并通过 pageshow 解锁且清理定时器
+  form.dispatch('submit');
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(posTimers.size, 1);
   winListeners.get('pageshow')();
   assert.equal(submitBtn.disabled, false, 'pageshow 应恢复提交按钮');
   assert.equal(form.dataset.posBusy, undefined);
+  assert.equal(posTimers.size, 0, 'pageshow 解锁应清理挂起的 10s 定时器');
+
+  // 验证 POS 模板结构：常驻收款方式胶囊含 5 档（含其他）、首屏 SSR 初始值
+  assert.match(posHTML, /id="expected-total-cents"\s+value="\{\{\.Order\.Total\}\}"/);
+  assert.match(posHTML, /id="sel-count">\{\{len \.Order\.Unpaid\}\}<\/b>/);
+  assert.match(posHTML, /<div class="dock-method"[\s\S]*value="other"[\s\S]*<\/div>/);
+  const panelChunk = posHTML.match(/<div class="loyalty-panel" id="loyalty-panel"[\s\S]*?<div class="dock-method"/)[0];
+  assert.doesNotMatch(panelChunk, /name="method"/, '收款方式单选胶囊应移出默认折叠的 #loyalty-panel');
 }
 
-// 2. 验证 Admin JS：移动端侧边栏开关与 inert、confirm cancel 不锁按钮。
+// 2. 验证 Admin JS：移动端侧边栏开关与 inert、data-confirm 委托与 10s 自动解锁兜底。
 {
   const body = mkEl('body');
   const firstLink = mkEl('a');
@@ -185,11 +222,16 @@ function mkEl(tag = 'div', attrs = {}) {
   const backdrop = mkEl('div');
   const workspace = mkEl('div');
   const formCancel = mkEl('form', { method: 'post' });
+  formCancel.setAttribute('data-confirm', '确认作废并退款？');
   const cancelBtn = mkEl('button', { type: 'submit' });
   formCancel._queryAlls.set('button[type="submit"], button:not([type]), input[type="submit"]', [cancelBtn]);
 
   const docListeners = new Map();
   const winListeners = new Map();
+  let confirmResult = false;
+  const confirmCalls = [];
+  let nextAdminTimerId = 1;
+  const adminTimers = new Map();
   const sandbox = {
     document: {
       documentElement: { dataset: { theme: 'light' } },
@@ -201,14 +243,28 @@ function mkEl(tag = 'div', attrs = {}) {
         '.sidebar-backdrop': backdrop,
         '.app-workspace': workspace,
       }[sel] || null),
-      querySelectorAll: sel => (sel === 'form' ? [formCancel] : []),
-      addEventListener(ev, fn) { docListeners.set(ev, fn); },
+      querySelectorAll: sel => {
+        if (sel === 'form') return [formCancel];
+        if (sel === 'form[data-submitting]') return formCancel.dataset.submitting ? [formCancel] : [];
+        return [];
+      },
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
       dispatchEvent() {},
     },
     window: {
       matchMedia: () => ({ matches: true, addEventListener() {} }),
       addEventListener(ev, fn) { winListeners.set(ev, fn); },
-      setTimeout: fn => { fn(); return 1; },
+      confirm(msg) { confirmCalls.push(msg); return confirmResult; },
+      setTimeout(fn, ms = 0) {
+        if (!ms) { fn(); return 0; }
+        const id = nextAdminTimerId++;
+        adminTimers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id) { adminTimers.delete(id); },
     },
     localStorage: { getItem: () => null, setItem() {} },
     Event: class { constructor(t) { this.type = t; } },
@@ -223,12 +279,39 @@ function mkEl(tag = 'div', attrs = {}) {
   assert.equal(workspace.inert, true);
   assert.equal(backdrop.hidden, false);
 
-  docListeners.get('keydown')({ key: 'Escape', preventDefault() {} });
+  for (const fn of docListeners.get('keydown') || []) fn({ key: 'Escape', preventDefault() {} });
   assert.equal(body.classList.contains('menu-open'), false, 'Escape 应关闭抽屉');
   assert.equal(workspace.inert, false);
 
-  formCancel.dispatch('submit', { defaultPrevented: true });
-  assert.equal(cancelBtn.disabled, false, 'onsubmit confirm 取消时不应禁用提交按钮');
+  // data-confirm 捕获阶段取消：阻止提交且不锁按钮
+  confirmResult = false;
+  let docSubmitPrevented = false;
+  const docSubmitEv = {
+    target: formCancel,
+    get defaultPrevented() { return docSubmitPrevented; },
+    preventDefault() { docSubmitPrevented = true; },
+  };
+  for (const fn of docListeners.get('submit') || []) fn(docSubmitEv);
+  assert.deepEqual(confirmCalls, ['确认作废并退款？']);
+  assert.equal(docSubmitPrevented, true, 'data-confirm 取消时应阻止表单提交');
+  formCancel.dispatch('submit', { defaultPrevented: docSubmitPrevented });
+  assert.equal(cancelBtn.disabled, false, 'data-confirm 取消时不应禁用提交按钮');
+  assert.equal(formCancel.dataset.submitting, undefined);
+
+  // data-confirm 确认通过：锁表单并挂 10s 超时自动解锁
+  confirmResult = true;
+  docSubmitPrevented = false;
+  for (const fn of docListeners.get('submit') || []) fn(docSubmitEv);
+  assert.equal(docSubmitPrevented, false);
+  formCancel.dispatch('submit', { defaultPrevented: docSubmitPrevented });
+  assert.equal(cancelBtn.disabled, true, '确认提交后应禁用按钮防连点');
+  assert.equal(formCancel.dataset.submitting, '1');
+  assert.equal(adminTimers.size, 1);
+  const [adminUnlock] = Array.from(adminTimers.values());
+  assert.equal(adminUnlock.ms, 10000);
+  adminTimers.clear();
+  adminUnlock.fn();
+  assert.equal(cancelBtn.disabled, false, '后台表单提交锁 10s 超时应自动解锁');
   assert.equal(formCancel.dataset.submitting, undefined);
 }
 

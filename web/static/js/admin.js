@@ -65,20 +65,40 @@
     }
   });
 
-  const unlockSubmittingForms = () => {
-    document.querySelectorAll('form[data-submitting]').forEach(form => {
-      delete form.dataset.submitting;
-      form.removeAttribute('aria-busy');
-      form.querySelectorAll('button[type="submit"], button:not([type]), input[type="submit"]').forEach(btn => {
-        btn.disabled = false;
-      });
+  // 统一委托 data-confirm 表单二次确认（捕获阶段先于防重复提交锁执行，取消时直接阻止提交）。
+  document.addEventListener('submit', event => {
+    const form = event.target;
+    if (!form || typeof form.getAttribute !== 'function') return;
+    const msg = form.getAttribute('data-confirm');
+    if (msg && !window.confirm(msg)) {
+      event.preventDefault();
+    }
+  }, true);
+
+  const submitUnlockTimers = new WeakMap();
+  const clearUnlockTimer = form => {
+    const tid = submitUnlockTimers.get(form);
+    if (tid != null) {
+      if (typeof window.clearTimeout === 'function') window.clearTimeout(tid);
+      submitUnlockTimers.delete(form);
+    }
+  };
+  const unlockForm = form => {
+    clearUnlockTimer(form);
+    delete form.dataset.submitting;
+    form.removeAttribute('aria-busy');
+    form.querySelectorAll('button[type="submit"], button:not([type]), input[type="submit"]').forEach(btn => {
+      btn.disabled = false;
     });
+  };
+  const unlockSubmittingForms = () => {
+    document.querySelectorAll('form[data-submitting]').forEach(unlockForm);
   };
   window.addEventListener('pageshow', unlockSubmittingForms);
 
   document.querySelectorAll('form').forEach(form => {
     form.addEventListener('submit', event => {
-      // 行内 onsubmit="return confirm(...)" 取消时先于本监听器调用 preventDefault，
+      // 行内 onsubmit 或 data-confirm 取消时先于本监听器调用 preventDefault，
       // 不早退就会把按钮永久禁用。
       if (event.defaultPrevented) return;
       if (!form.noValidate && !form.checkValidity()) {
@@ -103,6 +123,11 @@
           btn.disabled = true;
         });
       }, 0);
+      clearUnlockTimer(form);
+      const unlockId = window.setTimeout(() => {
+        if (form.dataset.submitting === '1') unlockForm(form);
+      }, 10000);
+      submitUnlockTimers.set(form, unlockId);
     });
   });
 
