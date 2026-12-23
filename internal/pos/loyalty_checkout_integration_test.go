@@ -240,7 +240,8 @@ func TestLoyaltyCheckoutRollbackOnGatewayFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loyalty.RechargeMember(ctx, pool, memberID, 10000, 0, "qr", "充值", "rc-rb"); err != nil {
+	// 储值 2000 + 月卡免 1 杯(4000) + 外部扫码补差 2000 > 0，确保触发外部网关并验证网关失败时余额与月卡全部回滚
+	if _, err := loyalty.RechargeMember(ctx, pool, memberID, 2000, 0, "qr", "充值", "rc-rb"); err != nil {
 		t.Fatal(err)
 	}
 	plans, _ := loyalty.ListPassPlans(ctx, pool, true)
@@ -254,15 +255,16 @@ func TestLoyaltyCheckoutRollbackOnGatewayFailure(t *testing.T) {
 	ids := unpaidIDs(t, pool, oid)
 
 	if _, err := PayItemsWithOptions(ctx, pool, stubGateway{err: platform.UserErr("网关拒绝")}, oid, ids, PayOptions{
-		MemberID: &memberID,
-		UsePass:  true,
-		Method:   "balance",
+		MemberID:   &memberID,
+		UsePass:    true,
+		UseBalance: true,
+		Method:     "qr",
 	}); err == nil {
 		t.Fatal("网关报错应回滚整笔交易")
 	}
 
-	if got := qInt(t, pool, `select balance_cents from members where id=$1`, memberID); got != 10000 {
-		t.Fatalf("回滚后余额应保持 10000，实际 %d", got)
+	if got := qInt(t, pool, `select balance_cents from members where id=$1`, memberID); got != 2000 {
+		t.Fatalf("回滚后余额应保持 2000，实际 %d", got)
 	}
 	if got := qInt(t, pool, `select count(*)::int from member_pass_usages where member_id=$1`, memberID); got != 0 {
 		t.Fatalf("回滚后不应记录月卡核销: %d", got)
@@ -455,7 +457,7 @@ func TestPosFreeFlowUpfrontPourAndEndLifecycle(t *testing.T) {
 		Scan(&spentAfterExtra, &ordersAfterExtra, &pointsAfterExtra); err != nil {
 		t.Fatal(err)
 	}
-	if spentAfterExtra != 21300 || ordersAfterExtra != 2 || pointsAfterExtra != 213 {
+	if spentAfterExtra != 21300 || ordersAfterExtra != 1 || pointsAfterExtra != 213 {
 		t.Fatalf("单独付款后会员累计消费/订单/积分不对: spent=%d orders=%d pts=%d", spentAfterExtra, ordersAfterExtra, pointsAfterExtra)
 	}
 

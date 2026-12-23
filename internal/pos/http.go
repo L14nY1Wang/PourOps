@@ -82,12 +82,14 @@ type PayPage struct {
 
 // Service 提供台位管理、加减单品、会员/月卡/折扣核销、分拆/合单结账以及收款/打印扩展接口。
 type Service struct {
-	pool     *pgxpool.Pool
-	renderer *ui.Renderer
-	bus      *event.EventBus
-	gateway  PaymentGateway
-	printer  ReceiptPrinter
-	settings *settings.SettingsStore
+	pool          *pgxpool.Pool
+	renderer      *ui.Renderer
+	bus           *event.EventBus
+	gateway       PaymentGateway
+	printer       ReceiptPrinter
+	settings      *settings.SettingsStore
+	searchLimiter *actorRateLimiter
+	bindLimiter   *actorRateLimiter
 }
 
 func NewService(pool *pgxpool.Pool, renderer *ui.Renderer, bus *event.EventBus, gw PaymentGateway, printer ReceiptPrinter) *Service {
@@ -98,12 +100,21 @@ func NewService(pool *pgxpool.Pool, renderer *ui.Renderer, bus *event.EventBus, 
 		printer = NoopPrinter{}
 	}
 	return &Service{
-		pool:     pool,
-		renderer: renderer,
-		bus:      bus,
-		gateway:  gw,
-		printer:  printer,
+		pool:          pool,
+		renderer:      renderer,
+		bus:           bus,
+		gateway:       gw,
+		printer:       printer,
+		searchLimiter: newActorRateLimiter(60, time.Minute),
+		bindLimiter:   newActorRateLimiter(30, time.Minute),
 	}
+}
+
+func rateLimitActorKey(r *http.Request) string {
+	if actor := strings.TrimSpace(platform.OperationActor(r.Context())); actor != "" {
+		return actor
+	}
+	return "anon:" + r.RemoteAddr
 }
 
 func (s *Service) SetSettingsStore(cfg *settings.SettingsStore) {
@@ -137,6 +148,8 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, guards ui.Guards) {
 	mux.HandleFunc("POST /pos/members/quick", guards.Any(s.PosMemberQuickCreate))
 	mux.HandleFunc("POST /pos/members/{id}/recharge", guards.Any(s.PosMemberRecharge))
 	mux.HandleFunc("POST /pos/members/{id}/pass", guards.Any(s.PosMemberIssuePass))
+
+	mux.HandleFunc("POST /admin/records/payment/{id}/refund", guards.Auth(s.RefundPayment))
 }
 
 func (s *Service) posMenu(r *http.Request) (*PosPage, error) {
@@ -417,9 +430,21 @@ func wantsJSON(r *http.Request) bool {
 }
 
 func (s *Service) PosMemberSearch(w http.ResponseWriter, r *http.Request) {
+	if s.searchLimiter != nil && !s.searchLimiter.Allow(rateLimitActorKey(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "检索过于频繁，请稍后再试"})
+		return
+	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	maskPhone := !loyalty.CanCustomDiscount(platform.ActorRole(r.Context()))
-	list, err := loyalty.SearchMembers(r.Context(), s.pool, q, 12)
+	var (
+		list []loyalty.MemberSnapshot
+		err  error
+	)
+	if maskPhone {
+		list, err = loyalty.SearchMembersForStaff(r.Context(), s.pool, q, 15)
+	} else {
+		list, err = loyalty.SearchMembers(r.Context(), s.pool, q, 15)
+	}
 	if err != nil {
 		writeJSONUserErr(w, err, "检索会员失败")
 		return
@@ -513,10 +538,12 @@ func (s *Service) PosMemberQuickCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.bus != nil {
+	if s.bus != nil && !res.Replayed {
+		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
 		if res.Recharge != nil && !res.Recharge.Replayed {
 			rec := res.Recharge
-			s.bus.Publish(ctx, event.EventMemberRecharged, platform.MemberEventSubject(rec.MemberName), map[string]any{
+			s.bus.Publish(pubCtx, event.EventMemberRecharged, platform.MemberEventSubject(rec.MemberName), map[string]any{
 				"member_id":           rec.MemberID,
 				"pay_cents":           rec.PayCents,
 				"bonus_cents":         rec.BonusCents,
@@ -526,7 +553,7 @@ func (s *Service) PosMemberQuickCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		if res.Pass != nil && !res.Pass.Replayed {
 			passRes := res.Pass
-			s.bus.Publish(ctx, event.EventPassPurchased, platform.MemberEventSubject(passRes.MemberName), map[string]any{
+			s.bus.Publish(pubCtx, event.EventPassPurchased, platform.MemberEventSubject(passRes.MemberName), map[string]any{
 				"member_id":   passRes.Pass.MemberID,
 				"pass_id":     passRes.Pass.ID,
 				"plan_name":   passRes.Pass.PlanName,
@@ -538,7 +565,7 @@ func (s *Service) PosMemberQuickCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"member": toMemberDTO(res.Member, maskPhone)})
+	writeJSON(w, http.StatusOK, map[string]any{"member": toMemberDTO(res.Member, maskPhone), "replayed": res.Replayed})
 }
 
 func (s *Service) PosMemberRecharge(w http.ResponseWriter, r *http.Request) {
@@ -568,7 +595,9 @@ func (s *Service) PosMemberRecharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !rec.Replayed && s.bus != nil {
-		s.bus.Publish(ctx, event.EventMemberRecharged, platform.MemberEventSubject(rec.MemberName), map[string]any{
+		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		s.bus.Publish(pubCtx, event.EventMemberRecharged, platform.MemberEventSubject(rec.MemberName), map[string]any{
 			"member_id":           rec.MemberID,
 			"pay_cents":           rec.PayCents,
 			"bonus_cents":         rec.BonusCents,
@@ -601,7 +630,9 @@ func (s *Service) PosMemberIssuePass(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !passRes.Replayed && s.bus != nil {
-		s.bus.Publish(ctx, event.EventPassPurchased, platform.MemberEventSubject(passRes.MemberName), map[string]any{
+		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		s.bus.Publish(pubCtx, event.EventPassPurchased, platform.MemberEventSubject(passRes.MemberName), map[string]any{
 			"member_id":   passRes.Pass.MemberID,
 			"pass_id":     passRes.Pass.ID,
 			"plan_name":   passRes.Pass.PlanName,
@@ -626,6 +657,14 @@ func (s *Service) PosBindOrderMember(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	orderID, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	back := fmt.Sprintf("/pos/order/%d", orderID)
+	if s.bindLimiter != nil && !s.bindLimiter.Allow(rateLimitActorKey(r)) {
+		if wantsJSON(r) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "绑定会员操作过于频繁，请稍后再试"})
+			return
+		}
+		platform.RedirectErr(w, r, back, "绑定会员操作过于频繁，请稍后再试")
+		return
+	}
 	_ = r.ParseForm()
 	maskPhone := !loyalty.CanCustomDiscount(platform.ActorRole(ctx))
 	memberID, _ := strconv.ParseInt(r.FormValue("member_id"), 10, 64)
@@ -794,6 +833,8 @@ func (s *Service) afterPayEffects(ctx context.Context, res PayResult) {
 	if res.Replayed {
 		return
 	}
+	// 脱离客户端请求取消信号并限定 3s 超时，防止弱网刚提交即断连导致丢小票或丢事件。
+	detached := context.WithoutCancel(ctx)
 	if s.printer != nil {
 		receipt := Receipt{
 			PaymentID:         res.PaymentID,
@@ -809,17 +850,19 @@ func (s *Service) afterPayEffects(ctx context.Context, res PayResult) {
 			PointsEarned:      res.PointsEarned,
 			PassCupsUsed:      res.PassCupsUsed,
 			ItemsCount:        res.ItemsCount,
-			Actor:             platform.OperationActor(ctx),
+			Actor:             platform.OperationActor(detached),
 			Lines:             res.Lines,
 		}
-		printCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		printCtx, cancel := context.WithTimeout(detached, 3*time.Second)
 		if err := s.printer.Print(printCtx, receipt); err != nil {
 			log.Printf("pos receipt print (%s) payment %d failed: %v", s.printer.Name(), res.PaymentID, err)
 		}
 		cancel()
 	}
 	if s.bus != nil {
-		s.bus.Publish(ctx, event.EventOrderPaid, res.SpotLabel, map[string]any{
+		pubCtx, cancel := context.WithTimeout(detached, 3*time.Second)
+		defer cancel()
+		s.bus.Publish(pubCtx, event.EventOrderPaid, res.SpotLabel, map[string]any{
 			"payment_id":               res.PaymentID,
 			"order_id":                 res.OrderID,
 			"spot":                     res.Spot,
@@ -847,7 +890,7 @@ func (s *Service) afterPayEffects(ctx context.Context, res PayResult) {
 			if saved <= 0 {
 				saved = res.PassDiscountCents
 			}
-			s.bus.Publish(ctx, event.EventPassRedeemed, platform.MemberEventSubject(res.MemberName), map[string]any{
+			s.bus.Publish(pubCtx, event.EventPassRedeemed, platform.MemberEventSubject(res.MemberName), map[string]any{
 				"payment_id":  res.PaymentID,
 				"order_id":    res.OrderID,
 				"member_id":   res.MemberID,
@@ -857,7 +900,7 @@ func (s *Service) afterPayEffects(ctx context.Context, res PayResult) {
 			})
 		}
 		for _, low := range res.LowStock {
-			s.bus.Publish(ctx, event.EventRetailLowStock, platform.RetailSubject(low.Name), map[string]any{
+			s.bus.Publish(pubCtx, event.EventRetailLowStock, platform.RetailSubject(low.Name), map[string]any{
 				"item_id": low.ItemID,
 				"name":    low.Name,
 				"stock":   low.Stock,
@@ -892,7 +935,7 @@ func (s *Service) PosFreeFlowStart(w http.ResponseWriter, r *http.Request) {
 		platform.RedirectErr(w, r, back, msg)
 		return
 	}
-	s.afterPayEffects(r.Context(), res)
+	s.afterPayEffects(context.WithoutCancel(r.Context()), res)
 	expNote := "本营业日 07:00 截止"
 	if res.FreeFlowExpiresAt != nil {
 		expNote = "有效至 " + platform.DateTimeText(res.FreeFlowExpiresAt)
@@ -945,7 +988,7 @@ func (s *Service) PosPay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.afterPayEffects(r.Context(), res)
+	s.afterPayEffects(context.WithoutCancel(r.Context()), res)
 
 	var notes []string
 	if res.SkippedCount > 0 {
@@ -991,4 +1034,46 @@ func (s *Service) PosPayPage(w http.ResponseWriter, r *http.Request) {
 		Layout: ui.Layout{Title: "收款"},
 		Pay:    &p,
 	})
+}
+
+func (s *Service) RefundPayment(w http.ResponseWriter, r *http.Request) {
+	paymentID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || paymentID <= 0 {
+		platform.RedirectErr(w, r, "/admin/records", "找不到这笔支付记录")
+		return
+	}
+	note := strings.TrimSpace(r.FormValue("note"))
+	res, err := VoidPayment(r.Context(), s.pool, paymentID, note)
+	if err != nil {
+		back := "/admin/records"
+		var oid int64
+		if qerr := s.pool.QueryRow(r.Context(), `select order_id from payments where id=$1`, paymentID).Scan(&oid); qerr == nil && oid > 0 {
+			back = fmt.Sprintf("/admin/records/orders/%d", oid)
+		}
+		if msg, ok := platform.UserErrorMessage(err); ok {
+			platform.RedirectErr(w, r, back, msg)
+			return
+		}
+		log.Printf("pos refund payment (%d): %v", paymentID, err)
+		platform.RedirectErr(w, r, back, "退款冲正失败，请稍后重试")
+		return
+	}
+	if res.ScreenChanged && s.bus != nil {
+		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+		defer cancel()
+		s.bus.Publish(pubCtx, event.EventScreenChanged, res.SpotLabel, map[string]any{
+			"payment_id":      res.PaymentID,
+			"order_id":        res.OrderID,
+			"voided_pours":    res.VoidedPours,
+			"had_retail_sale": res.HadRetailSale,
+		})
+	}
+	msg := fmt.Sprintf("支付单 #%d 已退款冲正 %s", res.PaymentID, platform.PriceText(res.AmountCents))
+	if res.BalanceRefundCents > 0 {
+		msg += fmt.Sprintf("（退回储值 %s）", platform.PriceText(res.BalanceRefundCents))
+	}
+	if res.PassCupsRestored > 0 {
+		msg += fmt.Sprintf("（恢复月卡 %d 杯）", res.PassCupsRestored)
+	}
+	platform.RedirectMsg(w, r, fmt.Sprintf("/admin/records/orders/%d", res.OrderID), msg)
 }
