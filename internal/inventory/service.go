@@ -40,6 +40,8 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, guards ui.Guards) {
 	mux.HandleFunc("POST /admin/beers/{id}/tap", guards.Auth(s.TapBeerHandler))
 	mux.HandleFunc("POST /admin/beers/{id}/untap", guards.Auth(s.UntapBeerHandler))
 	mux.HandleFunc("POST /admin/beers/{id}/toggle", guards.Auth(s.ToggleBeerHandler))
+	mux.HandleFunc("POST /admin/beers/{id}/archive", guards.Auth(s.ArchiveBeerHandler))
+	mux.HandleFunc("POST /admin/beers/{id}/unarchive", guards.Auth(s.UnarchiveBeerHandler))
 	mux.HandleFunc("POST /admin/beers/{id}/delete", guards.Auth(s.DeleteBeerHandler))
 
 	mux.HandleFunc("GET /admin/kegs", guards.Auth(s.KegList))

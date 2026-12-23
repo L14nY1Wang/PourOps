@@ -99,13 +99,6 @@ type KegFormPage struct {
 
 func (s *Service) KegList(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	allKegs, err := ListKegs(ctx, s.pool, false)
-	if err != nil {
-		log.Printf("keg list: %v", err)
-		http.Error(w, "加载酒桶列表失败，请稍后重试", http.StatusInternalServerError)
-		return
-	}
-
 	q := r.URL.Query()
 	status := strings.TrimSpace(q.Get("status"))
 	switch status {
@@ -119,47 +112,25 @@ func (s *Service) KegList(w http.ResponseWriter, r *http.Request) {
 	default:
 		verdict = "all"
 	}
-
-	cfg := s.currentPricing()
-	filtered := make([]Keg, 0, len(allKegs))
-	for _, k := range allKegs {
-		switch status {
-		case "active":
-			if k.TappedAt == nil || k.FinishedAt != nil {
-				continue
-			}
-		case "finished":
-			if k.FinishedAt == nil {
-				continue
-			}
-		case "untapped":
-			if k.TappedAt != nil || k.FinishedAt != nil {
-				continue
-			}
-		}
-		if verdict != "all" && k.EconomicsWithConfig(cfg).Verdict != verdict {
-			continue
-		}
-		filtered = append(filtered, k)
-	}
-
-	totalPages := max((len(filtered)+kegPageSize-1)/kegPageSize, 1)
 	page, _ := strconv.Atoi(strings.TrimSpace(q.Get("page")))
 	if page < 1 {
 		page = 1
 	}
-	if page > totalPages {
-		page = totalPages
+
+	cfg := s.currentPricing()
+	res, err := ListKegsPage(ctx, s.pool, status, verdict, cfg, page, kegPageSize)
+	if err != nil {
+		log.Printf("keg list: %v", err)
+		http.Error(w, "加载酒桶列表失败，请稍后重试", http.StatusInternalServerError)
+		return
 	}
-	start := (page - 1) * kegPageSize
-	end := min(start+kegPageSize, len(filtered))
-	paged := filtered[start:end]
+
 	var prevURL, nextURL string
-	if page > 1 {
-		prevURL = kegListURL(status, verdict, page-1)
+	if res.Page > 1 {
+		prevURL = kegListURL(status, verdict, res.Page-1)
 	}
-	if page < totalPages {
-		nextURL = kegListURL(status, verdict, page+1)
+	if res.Page < res.TotalPages {
+		nextURL = kegListURL(status, verdict, res.Page+1)
 	}
 
 	s.renderer.Render(w, r, "admin/kegs.html", &KegListPage{
@@ -167,13 +138,13 @@ func (s *Service) KegList(w http.ResponseWriter, r *http.Request) {
 			Title: "桶装盈亏",
 			Nav:   "kegs",
 		},
-		Kegs:       paged,
-		KegSummary: SummarizeKegsWithConfig(filtered, cfg),
+		Kegs:       res.Kegs,
+		KegSummary: res.Summary,
 		Status:     status,
 		Verdict:    verdict,
 		Pricing:    cfg,
-		Page:       page,
-		TotalPages: totalPages,
+		Page:       res.Page,
+		TotalPages: res.TotalPages,
 		PrevURL:    prevURL,
 		NextURL:    nextURL,
 	})
@@ -191,7 +162,7 @@ func (s *Service) KegEdit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "加载失败，请稍后重试", http.StatusInternalServerError)
 		return
 	}
-	beers, err := catalog.ListBeers(r.Context(), s.pool, false)
+	beers, err := catalog.ListBeersIncludeArchived(r.Context(), s.pool)
 	if err != nil {
 		log.Printf("keg edit list beers (%d): %v", id, err)
 		http.Error(w, "加载失败，请稍后重试", http.StatusInternalServerError)
@@ -227,7 +198,12 @@ func (s *Service) KegSave(w http.ResponseWriter, r *http.Request) {
 		k.ID, _ = strconv.ParseInt(id, 10, 64)
 	}
 	renderFail := func(status int, msg string) {
-		beers, _ := catalog.ListBeers(r.Context(), s.pool, false)
+		var beers []catalog.Beer
+		if k.ID > 0 {
+			beers, _ = catalog.ListBeersIncludeArchived(r.Context(), s.pool)
+		} else {
+			beers, _ = catalog.ListBeers(r.Context(), s.pool, false)
+		}
 		title := "新建酒桶"
 		if k.ID > 0 {
 			title = "编辑酒桶"

@@ -83,9 +83,10 @@ type BeerRow struct {
 
 type BeerListPage struct {
 	ui.Layout
-	Rows    []BeerRow
-	NextNo  int
-	Pricing settings.PricingConfig
+	Rows         []BeerRow
+	NextNo       int
+	Pricing      settings.PricingConfig
+	ShowArchived bool
 }
 
 func (p BeerListPage) PricingCfg() settings.PricingConfig {
@@ -110,7 +111,14 @@ type PurchasePage struct {
 }
 
 func (s *Service) BeerList(w http.ResponseWriter, r *http.Request) {
-	beers, err := catalog.ListBeers(r.Context(), s.pool, false)
+	showArchived := r.URL.Query().Get("archived") == "1" || strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("archived")), "all")
+	var beers []catalog.Beer
+	var err error
+	if showArchived {
+		beers, err = catalog.ListBeersIncludeArchived(r.Context(), s.pool)
+	} else {
+		beers, err = catalog.ListBeers(r.Context(), s.pool, false)
+	}
 	if err != nil {
 		log.Printf("beer list: %v", err)
 		http.Error(w, "加载酒单失败，请稍后重试", http.StatusInternalServerError)
@@ -142,8 +150,10 @@ func (s *Service) BeerList(w http.ResponseWriter, r *http.Request) {
 	used := make(map[int]bool, len(beers))
 	for _, b := range beers {
 		rows = append(rows, BeerRow{Beer: b, Keg: byBeer[b.ID], LastKeg: lastFinished[b.ID], Stock: stock[b.ID]})
-		if n, err := strconv.Atoi(strings.TrimSpace(b.No)); err == nil && n > 0 {
-			used[n] = true
+		if !b.Archived() {
+			if n, err := strconv.Atoi(strings.TrimSpace(b.No)); err == nil && n > 0 {
+				used[n] = true
+			}
 		}
 	}
 	next := 1
@@ -155,9 +165,10 @@ func (s *Service) BeerList(w http.ResponseWriter, r *http.Request) {
 			Title: "酒单 · 桶装",
 			Nav:   "beers",
 		},
-		Rows:    rows,
-		NextNo:  next,
-		Pricing: s.currentPricing(),
+		Rows:         rows,
+		NextNo:       next,
+		Pricing:      s.currentPricing(),
+		ShowArchived: showArchived,
 	})
 }
 
@@ -596,4 +607,40 @@ func (s *Service) DeleteBeerHandler(w http.ResponseWriter, r *http.Request) {
 		"beer_id": id,
 	})
 	platform.RedirectMsg(w, r, "/admin/beers", "已删除")
+}
+
+func (s *Service) ArchiveBeerHandler(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := catalog.ArchiveBeer(r.Context(), s.pool, id); err != nil {
+		if msg, ok := platform.UserErrorMessage(err); ok {
+			platform.RedirectErr(w, r, "/admin/beers", msg)
+			return
+		}
+		log.Printf("archive beer (%d): %v", id, err)
+		platform.RedirectErr(w, r, "/admin/beers", "归档失败，请稍后重试")
+		return
+	}
+	s.publish(r, event.EventScreenChanged, "", map[string]any{
+		"action":  "beer.archived",
+		"beer_id": id,
+	})
+	platform.RedirectMsg(w, r, "/admin/beers", "已归档退市酒款")
+}
+
+func (s *Service) UnarchiveBeerHandler(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := catalog.UnarchiveBeer(r.Context(), s.pool, id); err != nil {
+		if msg, ok := platform.UserErrorMessage(err); ok {
+			platform.RedirectErr(w, r, "/admin/beers?archived=1", msg)
+			return
+		}
+		log.Printf("unarchive beer (%d): %v", id, err)
+		platform.RedirectErr(w, r, "/admin/beers?archived=1", "恢复归档失败，请稍后重试")
+		return
+	}
+	s.publish(r, event.EventScreenChanged, "", map[string]any{
+		"action":  "beer.unarchived",
+		"beer_id": id,
+	})
+	platform.RedirectMsg(w, r, "/admin/beers", "已恢复酒款到在库酒单")
 }

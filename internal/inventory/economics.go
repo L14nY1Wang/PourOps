@@ -231,6 +231,9 @@ type KegEconomics struct {
 	CostCents            int
 	RevenueCents         int
 	ProfitCents          int
+	PromoCups            int
+	PromoPoursML         int
+	PromoGrossCents      int
 	TargetRevenueCents   int
 	TargetProfitCents    int
 	BreakEvenGapCents    int
@@ -252,7 +255,17 @@ type KegEconomics struct {
 	Diagnosis            string
 }
 
-func (e KegEconomics) LossPct() int          { return max(100-e.SellablePct, 0) }
+func (e KegEconomics) LossPct() int        { return max(100-e.SellablePct, 0) }
+func (e KegEconomics) HasPromoPours() bool { return e.PromoPoursML > 0 || e.PromoCups > 0 }
+func (e KegEconomics) PromoGrossText() string {
+	return platform.PriceText(e.PromoGrossCents)
+}
+func (e KegEconomics) PromoSharePct() int {
+	if e.CapacityML <= 0 || e.PromoPoursML <= 0 {
+		return 0
+	}
+	return int((int64(e.PromoPoursML)*100 + int64(e.CapacityML)/2) / int64(e.CapacityML))
+}
 func (e KegEconomics) ProfitText() string    { return platform.MoneyText(e.ProfitCents) }
 func (e KegEconomics) CostText() string      { return platform.PriceText(e.CostCents) }
 func (e KegEconomics) RevenueText() string   { return platform.PriceText(e.RevenueCents) }
@@ -310,6 +323,9 @@ func (k Keg) EconomicsWithConfig(cfg settings.PricingConfig) KegEconomics {
 		CostCents:            k.CostCents,
 		RevenueCents:         k.RevenueCents,
 		ProfitCents:          k.RevenueCents - k.CostCents,
+		PromoCups:            k.PromoCups,
+		PromoPoursML:         k.PromoPoursML,
+		PromoGrossCents:      k.PromoGrossCents,
 		TargetRevenueCents:   targetRev,
 		TargetProfitCents:    targetRev - k.CostCents,
 		ActualYieldPct:       actualYield,
@@ -350,6 +366,12 @@ func (k Keg) EconomicsWithConfig(cfg settings.PricingConfig) KegEconomics {
 	lowMarginPrice := k.SoldML > 0 && sml > 0 && int64(k.RevenueCents)*int64(sml) < int64(targetRev)*int64(k.SoldML)
 	// 实售均价是否低于可售出酒成本均价：Revenue/SoldML < Cost/SellableML
 	belowCostPrice := k.SoldML > 0 && sml > 0 && int64(k.RevenueCents)*int64(sml) < int64(k.CostCents)*int64(k.SoldML)
+	// 畅饮/月卡 0 元出杯的收入计入畅饮费或月卡售价，需剥离后再判断常规单杯定价是否偏低，避免把热门桶误诊为“建议涨价”。
+	paidML := max(k.SoldML-k.PromoPoursML, 0)
+	paidLowMarginPrice := paidML > 0 && sml > 0 && int64(k.RevenueCents)*int64(sml) < int64(targetRev)*int64(paidML)
+	paidBelowCostPrice := paidML > 0 && sml > 0 && int64(k.RevenueCents)*int64(sml) < int64(k.CostCents)*int64(paidML)
+	promoDistortedMargin := k.PromoPoursML > 0 && lowMarginPrice && (paidML == 0 || !paidLowMarginPrice)
+	promoDistortedCost := k.PromoPoursML > 0 && belowCostPrice && (paidML == 0 || !paidBelowCostPrice)
 
 	switch {
 	case k.FinishedAt != nil:
@@ -366,6 +388,12 @@ func (k Keg) EconomicsWithConfig(cfg settings.PricingConfig) KegEconomics {
 			e.VerdictTone = "warning"
 			var cause string
 			switch {
+			case promoDistortedMargin && lowYield:
+				cause = fmt.Sprintf("主因出酒率 %s（低于 %d%%）且含畅饮/月卡消耗 %dml（%d 杯，折合原价 %s，收入计入月卡/畅饮费）；常规单杯售价本身达标，无需误调单杯价。",
+					yieldLabel, cfg.SellablePct, k.PromoPoursML, k.PromoCups, platform.PriceText(k.PromoGrossCents))
+			case promoDistortedMargin:
+				cause = fmt.Sprintf("出酒率已达标，桶面实收偏低主因含畅饮/月卡消耗 %dml（%d 杯，折合原价 %s，收入计入月卡/畅饮费）；常规单杯定价正常，无需误调单杯售价。",
+					k.PromoPoursML, k.PromoCups, platform.PriceText(k.PromoGrossCents))
 			case lowYield && lowMarginPrice:
 				cause = fmt.Sprintf("主因出酒率仅 %s（低于 %d%% 假设）且实售均价低于 %d%% 毛利线。", yieldLabel, cfg.SellablePct, cfg.MarginPct)
 			case lowYield:
@@ -391,6 +419,12 @@ func (k Keg) EconomicsWithConfig(cfg settings.PricingConfig) KegEconomics {
 			switch {
 			case k.SoldML == 0:
 				cause = "本桶下架前无售出记录，未能收回任何成本。"
+			case promoDistortedCost && lowYield:
+				cause = fmt.Sprintf("出酒率 %s（预期 %d%%），且本桶含畅饮/月卡消耗 %dml（%d 杯，折合原价 %s，收入计入月卡/畅饮费），常规单杯定价并未低于成本线，请结合月卡/畅饮总收益评估。",
+					yieldLabel, cfg.SellablePct, k.PromoPoursML, k.PromoCups, platform.PriceText(k.PromoGrossCents))
+			case promoDistortedCost:
+				cause = fmt.Sprintf("本桶含畅饮/月卡消耗 %dml（%d 杯，折合原价 %s，收入计入月卡/畅饮费），拉低了桶面直接收款，常规单杯定价并未低于成本线，请结合月卡/畅饮总收益评估。",
+					k.PromoPoursML, k.PromoCups, platform.PriceText(k.PromoGrossCents))
 			case lowYield && belowCostPrice:
 				cause = fmt.Sprintf("出酒率仅 %s（低于 %d%%）且实售均价低于成本线。", yieldLabel, cfg.SellablePct)
 			case lowYield:
@@ -472,7 +506,8 @@ func (k Keg) UntapSummaryText() string {
 }
 
 // KegSummary 是多桶汇总概览（供 /admin/kegs 页 KPI 卡片使用）。
-// 营收/进价/盈亏/毛利率仅统计已开或已结且已填成本的桶，未开桶进价单独计入在库待开成本。
+// 营收/进价/盈亏/毛利率仅统计已开或已结且已填成本的桶，未开桶进价单独计入在库待开成本；
+// 同时拆分已结桶真实结算盈亏与在售桶投入/回收指标，避免把刚开桶的整桶进价直接拉低整体实盈亏。
 type KegSummary struct {
 	TotalCount               int
 	ActiveCount              int
@@ -489,6 +524,16 @@ type KegSummary struct {
 	FinishedBreakevenCount   int
 	FinishedLossCount        int
 	AvgFinishedYieldPct      int
+
+	FinishedRevenueCents int
+	FinishedCostCents    int
+	FinishedProfitCents  int
+	ActiveRevenueCents   int
+	ActiveCostCents      int
+	ActiveUncostedCount  int
+	TotalPromoCups       int
+	TotalPromoPoursML    int
+	TotalPromoGrossCents int
 }
 
 func (s KegSummary) TotalRevenueText() string { return platform.PriceText(s.TotalRevenueCents) }
@@ -505,6 +550,30 @@ func (s KegSummary) AvgFinishedYieldText() string {
 	}
 	return fmt.Sprintf("%d%%", s.AvgFinishedYieldPct)
 }
+func (s KegSummary) FinishedRevenueText() string { return platform.PriceText(s.FinishedRevenueCents) }
+func (s KegSummary) FinishedCostText() string    { return platform.PriceText(s.FinishedCostCents) }
+func (s KegSummary) FinishedProfitText() string  { return platform.MoneyText(s.FinishedProfitCents) }
+func (s KegSummary) FinishedProfitable() bool    { return s.FinishedProfitCents >= 0 }
+func (s KegSummary) FinishedMarginText() string {
+	return MarginPctText(s.FinishedRevenueCents, s.FinishedCostCents)
+}
+func (s KegSummary) ActiveRevenueText() string { return platform.PriceText(s.ActiveRevenueCents) }
+func (s KegSummary) ActiveCostText() string    { return platform.PriceText(s.ActiveCostCents) }
+func (s KegSummary) ActiveGapCents() int       { return max(s.ActiveCostCents-s.ActiveRevenueCents, 0) }
+func (s KegSummary) ActiveGapText() string     { return platform.PriceText(s.ActiveGapCents()) }
+func (s KegSummary) ActiveRecoveryPct() int {
+	if s.ActiveCostCents <= 0 {
+		return 0
+	}
+	return int(int64(s.ActiveRevenueCents) * 100 / int64(s.ActiveCostCents))
+}
+func (s KegSummary) ActiveRecoveryText() string {
+	if s.ActiveCostCents <= 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%d%%", s.ActiveRecoveryPct())
+}
+func (s KegSummary) TotalPromoGrossText() string { return platform.PriceText(s.TotalPromoGrossCents) }
 
 func SummarizeKegsWithConfig(kegs []Keg, cfg settings.PricingConfig) KegSummary {
 	cfg = cfg.Normalized()
@@ -512,6 +581,9 @@ func SummarizeKegsWithConfig(kegs []Keg, cfg settings.PricingConfig) KegSummary 
 	var finSoldML, finCapML int64
 	for _, k := range kegs {
 		sum.TotalCount++
+		sum.TotalPromoCups += k.PromoCups
+		sum.TotalPromoPoursML += k.PromoPoursML
+		sum.TotalPromoGrossCents += k.PromoGrossCents
 		started := k.TappedAt != nil || k.FinishedAt != nil
 		if started {
 			if k.CostCents > 0 {
@@ -535,6 +607,8 @@ func SummarizeKegsWithConfig(kegs []Keg, cfg settings.PricingConfig) KegSummary 
 			if k.CostCents <= 0 {
 				sum.FinishedUncostedCount++
 			} else {
+				sum.FinishedRevenueCents += k.RevenueCents
+				sum.FinishedCostCents += k.CostCents
 				switch e.Verdict {
 				case "target_met":
 					sum.FinishedTargetMetCount++
@@ -548,11 +622,18 @@ func SummarizeKegsWithConfig(kegs []Keg, cfg settings.PricingConfig) KegSummary 
 			}
 		case k.TappedAt != nil:
 			sum.ActiveCount++
+			if k.CostCents > 0 {
+				sum.ActiveRevenueCents += k.RevenueCents
+				sum.ActiveCostCents += k.CostCents
+			} else {
+				sum.ActiveUncostedCount++
+			}
 		default:
 			sum.UntappedCount++
 		}
 	}
 	sum.TotalProfitCents = sum.TotalRevenueCents - sum.TotalCostCents
+	sum.FinishedProfitCents = sum.FinishedRevenueCents - sum.FinishedCostCents
 	if finCapML > 0 {
 		sum.AvgFinishedYieldPct = int((finSoldML*100 + finCapML/2) / finCapML)
 	}
