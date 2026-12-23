@@ -108,9 +108,17 @@ func TestLoyaltyReportReconciliationAndOrderRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// ord1 零售净实收 2550 + ord2 零售 9 折 2700 = 5250
-	if sales.Current.Revenue != 5250 || sales.Retail.Revenue != 5250 || sales.Draft.Revenue != 0 {
-		t.Fatalf("营业额应只统计折后商品净收入 5250（不含充值和月卡预收），实际 %+v", sales)
+	// ord1 月卡核销 1 杯折算营收 + 零售折后 2550（其中储值赠金折让 232）+ ord2 零售 9 折 2700：
+	// 桶装确认营收 = passRec，零售 = 5250，赠金折让 = 232，净营业额 = passRec + 5250 - 232。
+	var wantPassRec int64
+	if err := tx.QueryRow(mgrCtx, `select coalesce(sum(recognized_cents), 0)::bigint from member_pass_usages where voided_at is null`).Scan(&wantPassRec); err != nil {
+		t.Fatal(err)
+	}
+	const wantBonusDisc int64 = 232 // 2550 - round(2550 * 20000 / 22000)
+	if wantPassRec <= 0 || sales.PassRecognizedCents != wantPassRec || sales.Draft.Revenue != wantPassRec ||
+		sales.Retail.Revenue != 5250 || sales.BonusDiscountCents != wantBonusDisc ||
+		sales.Current.Revenue != wantPassRec+5250-wantBonusDisc || sales.UncostedCups != 1 {
+		t.Fatalf("权责发生营业额/月卡折算/赠金折让口径不对: wantPassRec=%d actual=%+v", wantPassRec, sales)
 	}
 
 	li, err := LoadLoyaltyInsights(mgrCtx, tx, start, end, now)
@@ -120,6 +128,7 @@ func TestLoyaltyReportReconciliationAndOrderRecords(t *testing.T) {
 	// ord1 免杯让利 5800 + 手工 450 = 6250；ord2 包月折扣让利 300 -> 总让利 6550，月卡共省 6100，免杯 1 杯
 	wantPassSales := int64(plans[0].PriceCents) + 9900
 	if li.DiscountTotal != 6550 || li.PassCupsRedeemed != 1 || li.PassSavedCents != 6100 ||
+		li.PassRecognizedCents != wantPassRec || li.BonusDiscountCents != wantBonusDisc ||
 		li.BalanceConsumedCents != 2550 || li.ExternalReceivedCents != 2700 ||
 		li.RechargeCashCents != 20000 || li.RechargeBonusCents != 2000 ||
 		li.PassSalesCashCents != wantPassSales || li.TotalCashInflowCents() != 2700+20000+wantPassSales {
@@ -325,7 +334,7 @@ func TestLoyaltyInsightsBalancePassBuyAndAdjust(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. 储值余额购月卡（19900）：计入 BalancePassBuyCents 与 BalanceConsumedCents，不得计入 PassSalesCashCents
+	// 1. 储值余额购月卡（19900）：独立计入 BalancePassBuyCents，不混入 POS BalanceConsumedCents，也不计入 PassSalesCashCents
 	if _, err := loyalty.IssuePass(ctx, pool, memberID, balPlanID, "balance", "余额购卡", "ps-bal-buy-1"); err != nil {
 		t.Fatalf("储值余额购月卡失败: %v", err)
 	}
@@ -333,7 +342,7 @@ func TestLoyaltyInsightsBalancePassBuyAndAdjust(t *testing.T) {
 	if _, err := loyalty.IssuePass(ctx, pool, memberID, cashPlanID, "cash", "现金购卡", "ps-cash-buy-1"); err != nil {
 		t.Fatalf("现金购月卡失败: %v", err)
 	}
-	// 3. 普通储值消费（3000）：与余额购月卡合计为 BalanceConsumedCents = 22900
+	// 3. 普通储值消费（3000）：仅计 POS 储值扣款 BalanceConsumedCents = 3000（与余额购卡 19900 拆清）
 	orderID, err := pos.EnsureOrder(ctx, pool, "bar-1")
 	if err != nil {
 		t.Fatal(err)
@@ -369,11 +378,12 @@ func TestLoyaltyInsightsBalancePassBuyAndAdjust(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if li.BalancePassBuyCents != 19900 || li.BalanceConsumedCents != 22900 ||
+	if li.BalancePassBuyCents != 19900 || li.BalanceConsumedCents != 3000 ||
+		li.BalancePassBuyText() != "¥ 199" || li.BonusDiscountCents != 273 ||
 		li.PassSalesCashCents != 9900 || li.BalanceAdjustCents != 1500 ||
 		li.RechargeCashCents != 50000 || li.RechargeBonusCents != 5000 ||
 		li.ExternalReceivedCents != 0 || li.TotalCashInflowCents() != 59900 ||
-		li.TotalBalanceLiability != 33600 {
+		li.TotalBalanceLiability != 33600 || li.PassDeferredLiabilityCents != 29800 {
 		t.Fatalf("LoyaltyInsights 储值购卡与余额调账口径不对: %+v", li)
 	}
 }

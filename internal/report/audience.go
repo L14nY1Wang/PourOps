@@ -283,8 +283,8 @@ type CategorySegment struct {
 }
 
 func (s CategorySegment) Profit() int64       { return s.Revenue - s.Cost }
-func (s CategorySegment) RevenueText() string { return platform.PriceText(int(s.Revenue)) }
-func (s CategorySegment) ProfitText() string  { return platform.MoneyText(int(s.Profit())) }
+func (s CategorySegment) RevenueText() string { return platform.MoneyText64(s.Revenue) }
+func (s CategorySegment) ProfitText() string  { return platform.MoneyText64(s.Profit()) }
 func (s CategorySegment) MarginText() string  { return ratioPercentText(s.Profit(), s.Revenue) }
 func (s CategorySegment) CupShareText() string {
 	return fmt.Sprintf("%.1f%%", s.CupShare)
@@ -307,7 +307,7 @@ func (s CategorySegment) AvgCupText() string {
 	if s.Cups <= 0 {
 		return "—"
 	}
-	return platform.PriceText(int(s.AvgCupCents()))
+	return platform.MoneyText64(s.AvgCupCents())
 }
 
 func (s CategorySegment) CupsChangeText() string {
@@ -514,14 +514,14 @@ func (i AudienceInsights) HighestAvgCupCategory() *CategorySegment {
 }
 
 func (i AudienceInsights) TotalRevenueText() string {
-	return platform.PriceText(int(i.TotalRevenue))
+	return platform.MoneyText64(i.TotalRevenue)
 }
 
 func (i AudienceInsights) AvgCupText() string {
 	if i.TotalCups <= 0 {
 		return "—"
 	}
-	return platform.PriceText(int(math.Round(float64(i.TotalRevenue) / float64(i.TotalCups))))
+	return platform.MoneyText64(int64(math.Round(float64(i.TotalRevenue) / float64(i.TotalCups))))
 }
 
 func (i AudienceInsights) TotalVolumeText() string {
@@ -572,7 +572,59 @@ func normalizeAudienceCategory(rawCat, style string, allowed []string) string {
 	return platform.InferCategory(style, allowed)
 }
 
+// allocateWeighted 用最大余数法把整笔活动收入按权重无损分摊到各分类，保证分摊之和严格等于 total。
+func allocateWeighted(total int64, weights map[string]int64) map[string]int64 {
+	if total <= 0 || len(weights) == 0 {
+		return nil
+	}
+	type part struct {
+		cat    string
+		weight int64
+		base   int64
+		rem    int64
+	}
+	var sumW int64
+	items := make([]part, 0, len(weights))
+	for cat, w := range weights {
+		if w <= 0 {
+			continue
+		}
+		sumW += w
+		items = append(items, part{cat: cat, weight: w})
+	}
+	if sumW <= 0 || len(items) == 0 {
+		return nil
+	}
+	var sumBase int64
+	for i := range items {
+		num := total * items[i].weight
+		items[i].base = num / sumW
+		items[i].rem = num % sumW
+		sumBase += items[i].base
+	}
+	slices.SortFunc(items, func(a, b part) int {
+		if a.rem != b.rem {
+			return cmpInt64Desc(a.rem, b.rem)
+		}
+		if a.weight != b.weight {
+			return cmpInt64Desc(a.weight, b.weight)
+		}
+		return strings.Compare(a.cat, b.cat)
+	})
+	leftover := total - sumBase
+	for i := int64(0); i < leftover && int(i) < len(items); i++ {
+		items[i].base++
+	}
+	out := make(map[string]int64, len(items))
+	for _, it := range items {
+		out[it.cat] = it.base
+	}
+	return out
+}
+
 // LoadAudienceInsights 在只读事务快照中按酒单分类统计桶装精酿客户群口味偏好、杯型偏好与 POS 饮用场景。
+// 排除作废出酒与已退款单据，并将畅饮收入（按同场出酒毫升权重分摊）与月卡核销折算营收并入对应分类，
+// 使总营收与顶部 Sales.Draft.Revenue 保持同口径对齐。
 func LoadAudienceInsights(ctx context.Context, tx pgx.Tx, start, end time.Time, allowedCategories []string) (AudienceInsights, error) {
 	var out AudienceInsights
 	if len(allowedCategories) == 0 {
@@ -600,8 +652,6 @@ func LoadAudienceInsights(ctx context.Context, tx pgx.Tx, start, end time.Time, 
 	}
 
 	// 成本与 sales.go 同口径：按「营业日 × 分类」把合计金额舍入到分再累加。
-	// 逐笔舍入会和整日口径差出几百分；日/分类粒度舍入后，与 SalesInsights.Draft.Cost 的差
-	// 最多是每多一个分类每天 1 分（sales.go 的日总成本只舍入一次）。
 	rows, err := tx.Query(ctx, `
 		select case when p.poured_at >= $2 then 'cur' else 'prev' end as period,
 		       (p.poured_at at time zone 'UTC' + interval '1 hour')::date as day,
@@ -619,12 +669,12 @@ func LoadAudienceInsights(ctx context.Context, tx pgx.Tx, start, end time.Time, 
 		from keg_pours p
 		join kegs k on k.id = p.keg_id
 		join beers b on b.id = k.beer_id
-		where p.poured_at >= $1 and p.poured_at < $3
+		where p.voided_at is null
+		  and p.poured_at >= $1 and p.poured_at < $3
 		group by 1, 2, 3, 4, 5`, prevStart, start, end)
 	if err != nil {
 		return out, err
 	}
-	// 同一营业日同一分类可能命中多款酒，必须先按 (day, cat) 合计再舍入，否则逐行舍入与 sales.go 对不上。
 	type dayCatKey struct {
 		day string
 		cat string
@@ -664,6 +714,162 @@ func LoadAudienceInsights(ctx context.Context, tx pgx.Tx, start, end time.Time, 
 	}
 	for k, v := range costByDayCat {
 		accByCat[k.cat].costCents += int64(math.Round(v))
+	}
+
+	// 将期内未冲正单人畅饮收入按同 free_flow_id 出酒毫升权重无损分摊回对应酒款分类。
+	ffRevByID := make(map[int64]int64)
+	ffWeightsByID := make(map[int64]map[string]int64)
+	ffRows, err := tx.Query(ctx, `
+		with ff_charges as (
+			select i.free_flow_id as ff_id,
+			       sum(coalesce(i.paid_cents, i.unit_cents::bigint * i.qty))::bigint as rev
+			from order_items i
+			left join payments pay on pay.id = i.payment_id
+			where i.kind = 'free_flow'
+			  and i.free_flow_id is not null
+			  and i.paid_at is not null
+			  and i.paid_at >= $1 and i.paid_at < $2
+			  and (pay.id is null or pay.refunded_at is null)
+			group by i.free_flow_id
+		)
+		select c.ff_id,
+		       c.rev,
+		       coalesce(b.category, ''),
+		       coalesce(b.style, ''),
+		       coalesce(sum(case when p.ml > 0 then p.ml else p.cups end), 0)::bigint as weight
+		from ff_charges c
+		left join payments pay on pay.free_flow_id = c.ff_id and pay.refunded_at is null
+		left join keg_pours p on p.payment_id = pay.id
+		                     and p.voided_at is null
+		                     and (
+		                         p.promo_kind = 'free_flow'
+		                         or (
+		                             p.promo_kind = ''
+		                             and p.amount_cents = 0
+		                             and exists (
+		                                 select 1 from order_items oi
+		                                 where oi.payment_id = p.payment_id
+		                                   and oi.kind = 'beer'
+		                                   and oi.ref_id = p.keg_id
+		                                   and oi.free_flow_id = c.ff_id
+		                             )
+		                         )
+		                     )
+		left join kegs k on k.id = p.keg_id
+		left join beers b on b.id = k.beer_id
+		group by c.ff_id, c.rev, b.category, b.style`, start, end)
+	if err != nil {
+		return out, err
+	}
+	for ffRows.Next() {
+		var ffID, rev, weight int64
+		var rawCat, style string
+		if err := ffRows.Scan(&ffID, &rev, &rawCat, &style, &weight); err != nil {
+			ffRows.Close()
+			return out, err
+		}
+		if rev <= 0 {
+			continue
+		}
+		ffRevByID[ffID] = rev
+		if weight > 0 {
+			cat := normalizeAudienceCategory(rawCat, style, allowedCategories)
+			m := ffWeightsByID[ffID]
+			if m == nil {
+				m = make(map[string]int64)
+				ffWeightsByID[ffID] = m
+			}
+			m[cat] += weight
+		}
+	}
+	ffRows.Close()
+	if err := ffRows.Err(); err != nil {
+		return out, err
+	}
+	for ffID, rev := range ffRevByID {
+		shares := allocateWeighted(rev, ffWeightsByID[ffID])
+		for cat, share := range shares {
+			getAcc(cat).revenue += share
+			out.TotalRevenue += share
+		}
+	}
+
+	// 将期内未作废月卡核销折算营收按单笔支付内核销杯数权重无损分摊回对应酒款分类。
+	passRecByUsage := make(map[int64]int64)
+	passWeightsByUsage := make(map[int64]map[string]int64)
+	passRows, err := tx.Query(ctx, `
+		with pass_usages as (
+			select u.id as usage_id,
+			       u.payment_id,
+			       u.recognized_cents::bigint as rec_cents
+			from member_pass_usages u
+			left join payments pay on pay.id = u.payment_id
+			where u.voided_at is null
+			  and u.recognized_cents > 0
+			  and u.created_at >= $1 and u.created_at < $2
+			  and (pay.id is null or pay.refunded_at is null)
+		), item_lines as (
+			select pu.usage_id,
+			       pu.rec_cents,
+			       b.category,
+			       b.style,
+			       sum(oi.pass_redeemed_qty)::bigint as weight
+			from pass_usages pu
+			join order_items oi on oi.payment_id = pu.payment_id
+			                   and oi.kind = 'beer'
+			                   and oi.pass_redeemed_qty > 0
+			join kegs k on k.id = oi.ref_id
+			join beers b on b.id = k.beer_id
+			group by pu.usage_id, pu.rec_cents, b.category, b.style
+		), fallback_lines as (
+			select pu.usage_id,
+			       pu.rec_cents,
+			       b.category,
+			       b.style,
+			       sum(greatest(kp.cups, 1))::bigint as weight
+			from pass_usages pu
+			join keg_pours kp on kp.payment_id = pu.payment_id
+			                 and kp.voided_at is null
+			                 and kp.promo_kind = 'pass'
+			join kegs k on k.id = kp.keg_id
+			join beers b on b.id = k.beer_id
+			where not exists (select 1 from item_lines il where il.usage_id = pu.usage_id)
+			group by pu.usage_id, pu.rec_cents, b.category, b.style
+		)
+		select usage_id, rec_cents, category, style, weight
+		from (select * from item_lines union all select * from fallback_lines) t`, start, end)
+	if err != nil {
+		return out, err
+	}
+	for passRows.Next() {
+		var usageID, recCents, weight int64
+		var rawCat, style string
+		if err := passRows.Scan(&usageID, &recCents, &rawCat, &style, &weight); err != nil {
+			passRows.Close()
+			return out, err
+		}
+		if recCents <= 0 || weight <= 0 {
+			continue
+		}
+		passRecByUsage[usageID] = recCents
+		cat := normalizeAudienceCategory(rawCat, style, allowedCategories)
+		m := passWeightsByUsage[usageID]
+		if m == nil {
+			m = make(map[string]int64)
+			passWeightsByUsage[usageID] = m
+		}
+		m[cat] += weight
+	}
+	passRows.Close()
+	if err := passRows.Err(); err != nil {
+		return out, err
+	}
+	for usageID, rec := range passRecByUsage {
+		shares := allocateWeighted(rec, passWeightsByUsage[usageID])
+		for cat, share := range shares {
+			getAcc(cat).revenue += share
+			out.TotalRevenue += share
+		}
 	}
 
 	var posProfitTotal int64
@@ -714,14 +920,15 @@ func LoadAudienceInsights(ctx context.Context, tx pgx.Tx, start, end time.Time, 
 	})
 	assignDistinctSegmentColors(out.Segments)
 
-	// 杯型按毫升/杯分档；没记毫升或杯数的记录归入 UnknownCups，保证 Total() 与 TotalCups 对得上。
+	// 杯型按毫升/杯分档；排除已作废出酒，没记毫升或杯数的记录归入 UnknownCups，保证 Total() 与 TotalCups 对得上。
 	if err := tx.QueryRow(ctx, `
 		select coalesce(sum(case when p.ml > 0 and p.cups > 0 and p.ml::numeric / p.cups <= 200 then p.cups else 0 end), 0)::bigint,
 		       coalesce(sum(case when p.ml > 0 and p.cups > 0 and p.ml::numeric / p.cups > 200 and p.ml::numeric / p.cups <= 400 then p.cups else 0 end), 0)::bigint,
 		       coalesce(sum(case when p.ml > 0 and p.cups > 0 and p.ml::numeric / p.cups > 400 then p.cups else 0 end), 0)::bigint,
 		       coalesce(sum(case when p.ml <= 0 or p.cups <= 0 then p.cups else 0 end), 0)::bigint
 		from keg_pours p
-		where p.poured_at >= $1 and p.poured_at < $2`, start, end).
+		where p.voided_at is null
+		  and p.poured_at >= $1 and p.poured_at < $2`, start, end).
 		Scan(&out.CupSizes.SmallCups, &out.CupSizes.MediumCups, &out.CupSizes.LargeCups, &out.CupSizes.UnknownCups); err != nil {
 		return out, err
 	}
@@ -735,11 +942,13 @@ func LoadAudienceInsights(ctx context.Context, tx pgx.Tx, start, end time.Time, 
 		       coalesce(sum(i.qty), 0)::bigint as cups
 		from order_items i
 		join orders o on o.id = i.order_id
+		left join payments pay on pay.id = i.payment_id
 		join kegs k on k.id = i.ref_id
 		join beers b on b.id = k.beer_id
 		where i.kind = 'beer'
 		  and i.paid_at is not null
 		  and i.paid_at >= $1 and i.paid_at < $2
+		  and (pay.id is null or pay.refunded_at is null)
 		group by 1, 2, 3`, start, end)
 	if err != nil {
 		return out, err
