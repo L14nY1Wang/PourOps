@@ -273,7 +273,13 @@
     display:inline-flex;align-items:center;padding:.14rem .48rem;border-radius:999px;
     background:var(--foam-soft);color:var(--foam);font-size:.7rem;font-weight:700;
   }
-  .preview-err{margin:0 0 .5rem;padding:.45rem .65rem;border-radius:8px;background:var(--danger-soft);color:var(--danger);font-size:.75rem;font-weight:600}
+  .preview-err{
+    display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;
+    margin:0 0 .5rem;padding:.45rem .65rem;border-radius:8px;background:var(--danger-soft);color:var(--danger);font-size:.75rem;font-weight:600;
+  }
+  .preview-retry-btn{flex:none;border-color:#ebb8bf;color:var(--danger)}
+  .preview-retry-btn:hover{background:#fff;border-color:var(--danger);color:var(--danger)}
+  .dock-method{margin-bottom:.55rem}
   .loyalty-toggle{
     width:100%;display:flex;align-items:center;justify-content:space-between;margin-bottom:.55rem;padding:.38rem .65rem;
     border:1px dashed var(--line);border-radius:var(--r-sm);background:var(--inset);color:var(--ink-2);font-size:.76rem;font-weight:650;
@@ -290,7 +296,7 @@
     color:var(--ink-2);font-size:.74rem;font-weight:650;
   }
   .chip-btn.is-active{background:var(--cobalt-soft);border-color:var(--cobalt);color:var(--cobalt-ink)}
-  .method-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.35rem}
+  .method-row{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.32rem}
   .method-pill{
     position:relative;display:flex;cursor:pointer;
   }
@@ -666,8 +672,8 @@
 
         <form method="post" action="/pos/order/{{.Order.ID}}/pay" id="pay-form">
           <input type="hidden" name="idempotency_key" value="{{.PayToken}}">
-          <input type="hidden" name="expected_total_cents" id="expected-total-cents" value="">
-          <input type="hidden" name="expected_external_cents" id="expected-external-cents" value="">
+          <input type="hidden" name="expected_total_cents" id="expected-total-cents" value="{{.Order.Total}}">
+          <input type="hidden" name="expected_external_cents" id="expected-external-cents" value="{{.Order.Total}}">
           <input type="hidden" name="member_id" id="member-id-input" value="{{if .Order.Member}}{{.Order.Member.ID}}{{end}}">
           <input type="hidden" name="pass_id" id="pass-id-input" value="">
           <input type="hidden" name="discount_rule_id" id="discount-rule-input" value="">
@@ -721,7 +727,7 @@
           {{if .Order.Unpaid}}
           <div class="dock">
             <button class="loyalty-toggle" type="button" id="toggle-loyalty-panel" aria-expanded="false" aria-controls="loyalty-panel">
-              <span>优惠 / 月卡 / 收款方式</span>
+              <span>优惠 / 月卡 / 积分 / 混付</span>
               <span id="toggle-loyalty-state">展开</span>
             </button>
             <div class="loyalty-panel" id="loyalty-panel" hidden>
@@ -766,26 +772,26 @@
                 <span id="loyalty-points-meta"></span>
               </div>
 
-              <div>
-                <span class="loyalty-sec-title">收款方式</span>
-                <div class="method-row">
-                  <label class="method-pill"><input type="radio" name="method" value="qr" checked><span>扫码</span></label>
-                  <label class="method-pill"><input type="radio" name="method" value="cash"><span>现金</span></label>
-                  <label class="method-pill"><input type="radio" name="method" value="card"><span>刷卡</span></label>
-                  <label class="method-pill"><input type="radio" name="method" value="balance"{{if not .Order.Member}} disabled{{end}}><span>储值</span></label>
-                </div>
-              </div>
-
               <div class="loyalty-check" id="loyalty-balance-row" hidden>
                 <label><input type="checkbox" name="use_balance" id="use-balance-check" value="1"> 优先扣储值余额（不足时由所选方式补差）</label>
                 <span id="loyalty-balance-meta"></span>
               </div>
             </div>
 
+            <div class="dock-method" role="radiogroup" aria-label="收款方式">
+              <div class="method-row">
+                <label class="method-pill"><input type="radio" name="method" value="qr" checked><span>扫码</span></label>
+                <label class="method-pill"><input type="radio" name="method" value="cash"><span>现金</span></label>
+                <label class="method-pill"><input type="radio" name="method" value="card"><span>刷卡</span></label>
+                <label class="method-pill"><input type="radio" name="method" value="balance"{{if not .Order.Member}} disabled{{end}}><span>储值</span></label>
+                <label class="method-pill"><input type="radio" name="method" value="other"><span>其他</span></label>
+              </div>
+            </div>
+
             <div class="preview-badges" id="preview-badges"></div>
             <p class="preview-err" id="preview-err" role="alert" hidden></p>
             <div class="dock-sum" aria-live="polite">
-              <span class="dock-label">已选 <b id="sel-count">0</b> 行</span>
+              <span class="dock-label">已选 <b id="sel-count">{{len .Order.Unpaid}}</b> 行</span>
               <span class="dock-gross" id="sel-gross" hidden></span>
               <strong id="sel-total">{{.Order.TotalText}}</strong>
               <span class="dock-note">合计 = 勾选行</span>
@@ -1003,6 +1009,15 @@
       try { sessionStorage.removeItem(uncheckedKey); } catch (e) {}   // 订单已结清，勾选状态作废
     }
     if (form) {
+      // 拦截 #pay-form 内所有非提交输入框的 Enter 键，避免在自定义折扣或备注框按回车时触发首行 .step /less 误删商品。
+      form.addEventListener('keydown', ev => {
+        if (ev.key !== 'Enter') return;
+        const target = ev.target;
+        if (!target || target.tagName !== 'INPUT') return;
+        const type = String(target.type || 'text').toLowerCase();
+        if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') return;
+        ev.preventDefault();
+      });
       restoreUnchecked();
       const out = document.getElementById('sel-total');
       const count = document.getElementById('sel-count');
@@ -1089,16 +1104,26 @@
     });
     if (filterInput) filterInput.addEventListener('input', applyFilter);
 
-    // P2-8：POS 结账、加单、改量、畅饮与开台表单防重复提交，pageshow 时自动解锁。
+    // P2-8：POS 结账、加单、改量、畅饮与开台表单防重复提交；pageshow 与 10s 超时双兜底自动解锁。
     const posSubmitSelector = '#pay-form, .tile-form, .spot-form, .spot-group form, #freeflow-start-form, #freeflow-end-form';
-    const unlockPosForms = () => {
-      document.querySelectorAll('form[data-pos-busy]').forEach(f => {
-        delete f.dataset.posBusy;
-        f.removeAttribute('aria-busy');
-        f.querySelectorAll('button[type="submit"], input[type="submit"]').forEach(btn => {
-          btn.disabled = false;
-        });
+    const posUnlockTimers = new WeakMap();
+    const clearPosTimer = f => {
+      const tid = posUnlockTimers.get(f);
+      if (tid != null) {
+        if (typeof window.clearTimeout === 'function') window.clearTimeout(tid);
+        posUnlockTimers.delete(f);
+      }
+    };
+    const unlockPosForm = f => {
+      clearPosTimer(f);
+      delete f.dataset.posBusy;
+      f.removeAttribute('aria-busy');
+      f.querySelectorAll('button[type="submit"], input[type="submit"]').forEach(btn => {
+        btn.disabled = false;
       });
+    };
+    const unlockPosForms = () => {
+      document.querySelectorAll('form[data-pos-busy]').forEach(unlockPosForm);
       if (syncPay) syncPay();
     };
     window.addEventListener('pageshow', unlockPosForms);
@@ -1117,6 +1142,13 @@
             btn.disabled = true;
           });
         }, 0);
+        clearPosTimer(f);
+        const unlockId = window.setTimeout(() => {
+          if (f.dataset.posBusy !== '1') return;
+          unlockPosForm(f);
+          if (syncPay && f === form) syncPay();
+        }, 10000);
+        posUnlockTimers.set(f, unlockId);
       });
     });
   })();

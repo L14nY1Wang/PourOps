@@ -101,8 +101,8 @@
           </select>
         </div>
         <div class="editor-field">
-          <label class="label" for="pl-fold">超出/包月折率（0.1–10 折）</label>
-          <input class="form-control" id="pl-fold" name="discount_fold" type="text" inputmode="decimal" value="10">
+          <label class="label" for="pl-fold">超出/包月折率（0.1–9.99 折）</label>
+          <input class="form-control" id="pl-fold" name="discount_fold" type="text" inputmode="decimal" value="9">
         </div>
         <div class="editor-field">
           <label class="label" for="pl-sort">排序</label>
@@ -138,7 +138,7 @@
     {{if .Passes}}
     <div class="table-responsive">
       <table class="table table-hover align-middle mb-0">
-        <thead class="table-light"><tr><th>会员</th><th>月卡方案</th><th>实收 / 渠道</th><th class="num">今日 / 累计</th><th>有效期</th><th>状态</th></tr></thead>
+        <thead class="table-light"><tr><th>会员</th><th>月卡方案</th><th>实收 / 渠道</th><th class="num">今日 / 累计</th><th>折算 / 余值 / 退款</th><th>有效期</th><th>状态</th><th class="num">操作</th></tr></thead>
         <tbody>
         {{range .Passes}}
           <tr>
@@ -146,8 +146,31 @@
             <td>{{.Pass.PlanName}}</td>
             <td>{{.Pass.PriceText}} <small class="text-muted">({{.Pass.PayMethodText}})</small></td>
             <td class="num mono-num">{{.Pass.UsedToday}} / {{.Pass.UsedTotal}} 杯</td>
+            <td class="small">
+              <div>已折算 <strong class="mono-num">{{.Pass.RecognizedText}}</strong> · 余值 <strong class="mono-num" data-cents-format="{{.Pass.RemainingValueCents}}">{{if eq .Pass.RemainingValueCents 0}}¥ 0{{else if eq .Pass.RemainingValueCents .Pass.PriceCents}}{{.Pass.PriceText}}{{else}}{{.Pass.PriceText}} − {{.Pass.RecognizedText}}{{end}}</strong></div>
+              {{if gt .Pass.RefundCents 0}}<div class="text-danger">已退 <strong class="mono-num">{{.Pass.RefundText}}</strong>{{if .Pass.RefundedAt}}（{{.Pass.RefundedText}}）{{end}}{{if .Pass.RefundNote}} · {{.Pass.RefundNote}}{{end}}</div>{{end}}
+            </td>
             <td class="small mono-num">{{.Pass.StartsText}} ~ {{.Pass.ExpiresText}}</td>
             <td><span class="badge {{.Pass.StatusBadgeClass}}">{{.Pass.StatusLabel}}</span></td>
+            <td class="num">
+              {{if and (eq .Pass.Status "active") (not .Pass.IsExpired)}}
+              <details class="d-inline-block text-start">
+                <summary class="button button--danger-soft button--sm">退卡 / 作废</summary>
+                <form class="mt-2 p-2 border rounded bg-light-subtle d-flex flex-column gap-2" style="min-width:220px" method="post" action="/admin/members/{{.Pass.MemberID}}/passes/{{.Pass.ID}}/revoke" data-confirm="确认作废「{{.MemberName}}」的月卡「{{.Pass.PlanName}}」并按所选方式处理退款？操作不可恢复。">
+                  <select class="form-select form-select-sm" name="refund_mode" data-refund-mode aria-label="退卡方式">
+                    <option value="auto">按未核销余值退款</option>
+                    <option value="none">仅作废不退款</option>
+                    <option value="custom">自定义退款金额</option>
+                  </select>
+                  <input class="form-control form-control-sm" type="text" inputmode="decimal" name="refund_yuan" data-refund-custom placeholder="自定义退款额（元）" aria-label="自定义退款金额（元）" hidden>
+                  <input class="form-control form-control-sm" type="text" name="note" maxlength="200" placeholder="退卡/作废备注（选填）" aria-label="退卡或作废备注">
+                  <button class="button button--danger-soft button--sm" type="submit">确认作废</button>
+                </form>
+              </details>
+              {{else}}
+              <span class="text-muted small">—</span>
+              {{end}}
+            </td>
           </tr>
         {{end}}
         </tbody>
@@ -189,10 +212,43 @@
 {{define "scripts"}}
 <script>
 (() => {
+  const formatCents = c => {
+    const n = Number(c);
+    if (!Number.isFinite(n)) return '';
+    return '¥ ' + (n % 100 === 0 ? String(n / 100) : (n / 100).toFixed(2));
+  };
+  document.querySelectorAll('[data-cents-format]').forEach(el => {
+    const txt = formatCents(el.dataset.centsFormat);
+    if (txt) el.textContent = txt;
+  });
+  document.querySelectorAll('[data-refund-mode]').forEach(sel => {
+    const form = sel.closest('form');
+    const customInput = form ? form.querySelector('[data-refund-custom]') : null;
+    const syncCustom = () => {
+      if (!customInput) return;
+      const isCustom = sel.value === 'custom';
+      customInput.hidden = !isCustom;
+      customInput.required = isCustom;
+      if (!isCustom) customInput.value = '';
+    };
+    sel.addEventListener('change', syncCustom);
+    syncCustom();
+  });
+
   const f = document.getElementById('plan-form');
   if (!f) return;
   const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
   const titleEl = document.getElementById('plan-form-title');
+  const benefitEl = document.getElementById('pl-benefit');
+  const foldEl = document.getElementById('pl-fold');
+  const clampFold = () => {
+    if (!benefitEl || !foldEl) return;
+    if (benefitEl.value === 'discount' || benefitEl.value === 'hybrid') {
+      const n = parseFloat(foldEl.value);
+      if (!Number.isFinite(n) || n >= 10 || n <= 0) foldEl.value = '9';
+    }
+  };
+  if (benefitEl) benefitEl.addEventListener('change', clampFold);
   document.querySelectorAll('[data-edit-plan]').forEach(btn => {
     btn.addEventListener('click', () => {
       setVal('plan-id', btn.dataset.editPlan);
@@ -206,7 +262,8 @@
       setVal('pl-maxml', btn.dataset.maxml);
       setVal('pl-maxunit', btn.dataset.maxunit || '0');
       setVal('pl-capmode', btn.dataset.capmode);
-      setVal('pl-fold', btn.dataset.fold);
+      setVal('pl-fold', btn.dataset.fold || '9');
+      clampFold();
       setVal('pl-sort', btn.dataset.sort);
       setVal('pl-note', btn.dataset.note);
       const act = document.getElementById('pl-active');

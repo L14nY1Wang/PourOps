@@ -111,18 +111,3 @@
   </div>
 </div>
 {{end}}
-
-{{define "scripts"}}
-<script>
-(() => {
-  document.addEventListener('submit', ev => {
-    const form = ev.target;
-    if (!(form instanceof HTMLFormElement)) return;
-    const msg = form.getAttribute('data-confirm');
-    if (msg && !window.confirm(msg)) {
-      ev.preventDefault();
-    }
-  }, true);
-})();
-</script>
-{{end}}

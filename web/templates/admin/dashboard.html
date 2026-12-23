@@ -40,12 +40,15 @@
     <div class="stat-top"><span>营业额</span><i class="bi bi-cash-coin" aria-hidden="true"></i></div>
     <strong class="stat-value">{{.Sales.Current.RevenueText}}</strong>
     <div class="stat-meta">销量 {{.Sales.Current.Qty}} 杯/件 · 上期 {{.Sales.Previous.RevenueText}} · 环比 <strong>{{.Sales.RevenueChangeText}}</strong></div>
+    {{if or (gt .Sales.PassRecognizedCents 0) (gt .Sales.BonusDiscountCents 0)}}
+    <div class="stat-meta">{{if gt .Sales.PassRecognizedCents 0}}含月卡折算 <strong>{{.Sales.PassRecognizedText}}</strong>{{end}}{{if and (gt .Sales.PassRecognizedCents 0) (gt .Sales.BonusDiscountCents 0)}} · {{end}}{{if gt .Sales.BonusDiscountCents 0}}已扣赠金折让 <strong>-{{.Sales.BonusDiscountText}}</strong>{{end}}</div>
+    {{end}}
   </div>
   <div class="card stat-card">
     <div class="stat-top"><span>毛利</span><i class="bi bi-graph-up-arrow stat-icon--success" aria-hidden="true"></i></div>
     <strong class="stat-value">{{.Sales.Current.ProfitText}}</strong>
-    <div class="stat-meta">成本 {{.Sales.Current.CostText}} · 毛利率 {{.Sales.Current.MarginText}} · 环比 <strong>{{.Sales.ProfitChangeText}}</strong>{{if gt .Sales.FinishedWasteCost 0}} · 含结桶损耗 {{.Sales.FinishedWasteCostText}}{{end}}</div>
-    {{if gt .Sales.UncostedRevenue 0}}<div class="stat-meta text-warning">含 {{.Sales.UncostedRevenueText}} 未填成本售出，毛利率偏高仅供参考</div>{{end}}
+    <div class="stat-meta">成本 {{.Sales.Current.CostText}} · 毛利率 {{.Sales.Current.MarginText}} · 环比 <strong>{{.Sales.ProfitChangeText}}</strong>{{if ne .Sales.FinishedWasteCost 0}} · 含结桶调账 {{.Sales.FinishedWasteCostText}}{{end}}</div>
+    {{if .Sales.HasUncosted}}<div class="stat-meta text-warning">含 {{if gt .Sales.UncostedCups 0}}{{.Sales.UncostedCups}} 杯未填成本出酒{{end}}{{if and (gt .Sales.UncostedCups 0) (gt .Sales.UncostedRevenue 0)}}（{{.Sales.UncostedRevenueText}}）{{else if gt .Sales.UncostedRevenue 0}}{{.Sales.UncostedRevenueText}} 未填成本售出{{end}}，毛利率偏高仅供参考</div>{{end}}
   </div>
   <div class="card stat-card">
     <div class="stat-top"><span>桶装精酿</span><i class="bi bi-cup-straw stat-icon--amber" aria-hidden="true"></i></div>
@@ -68,11 +71,23 @@
     <a class="subtle-link" href="/admin/records">销售订单<i class="bi bi-chevron-right" aria-hidden="true"></i></a>
   </div>
   <div class="pos-figures">
-    <div class="pos-figure"><span>实收金额</span><strong>{{.POS.ReceivedText}}</strong></div>
+    <div class="pos-figure">
+      <span>实收金额</span>
+      <strong>{{.POS.ReceivedText}}</strong>
+      <small class="text-muted">外部渠道 {{.POS.ExternalReceivedText}} · 储值扣款 {{.POS.BalancePaidText}}</small>
+    </div>
     <div class="pos-figure"><span>有收款订单数</span><strong>{{.POS.Orders}}</strong></div>
     <div class="pos-figure"><span>支付笔数</span><strong>{{.POS.Payments}}</strong></div>
     <div class="pos-figure"><span>客单价</span><strong>{{.POS.AverageText}}</strong></div>
   </div>
+  {{if .POS.MethodBreakdown}}
+  <div class="d-flex flex-wrap gap-2 mt-2 mb-3 small text-muted" aria-label="外部渠道实收拆分">
+    <span class="fw-semibold">外部渠道拆分：</span>
+    {{range .POS.MethodBreakdown}}
+    <span class="badge bg-light text-dark border">{{.Label}} {{.AmountText}}（{{.Count}} 笔）</span>
+    {{end}}
+  </div>
+  {{end}}
   {{if or .POS.Orders .POS.Payments}}
   <div class="pos-chart"><canvas id="posHoursChart" role="img" aria-label="POS 分时段实收与支付笔数图，数据表见下方">POS 分时段数据见下方表格。</canvas></div>
   <details class="overview-data">
@@ -96,13 +111,13 @@
     <a class="subtle-link" href="/admin/members">会员管理<i class="bi bi-chevron-right" aria-hidden="true"></i></a>
   </div>
   <div class="pos-figures">
-    <div class="pos-figure"><span>周期现金总流入</span><strong>{{.Loyalty.TotalCashInflowText}}</strong><small class="text-muted">POS外部 {{.Loyalty.ExternalReceivedText}} + 储值 {{.Loyalty.RechargeCashText}} + 售卡 {{.Loyalty.PassSalesCashText}}</small></div>
-    <div class="pos-figure"><span>优惠让利 / 月卡</span><strong>{{.Loyalty.DiscountTotalText}}</strong><small class="text-muted">月卡核销 {{.Loyalty.PassCupsRedeemed}} 杯（省 {{.Loyalty.PassSavedText}}）</small></div>
-    <div class="pos-figure"><span>储值充消情况</span><strong>{{.Loyalty.RechargeCashText}}</strong><small class="text-muted">赠金 {{.Loyalty.RechargeBonusText}} · 储值消费 {{.Loyalty.BalanceConsumedText}}{{if ne .Loyalty.BalanceAdjustCents 0}} · 调账 {{.Loyalty.BalanceAdjustText}}{{end}}</small></div>
+    <div class="pos-figure"><span>周期现金总流入</span><strong>{{.Loyalty.TotalCashInflowText}}</strong><small class="text-muted">POS外部 {{.Loyalty.ExternalReceivedText}} + 储值 {{.Loyalty.RechargeCashText}} + 售卡净收 {{.Loyalty.PassSalesCashText}}</small></div>
+    <div class="pos-figure"><span>优惠让利 / 月卡折算</span><strong>{{.Loyalty.DiscountTotalText}}</strong><small class="text-muted">月卡核销 {{.Loyalty.PassCupsRedeemed}} 杯（省 {{.Loyalty.PassSavedText}} · 折算营收 {{.Loyalty.PassRecognizedText}}）{{if gt .Loyalty.BonusDiscountCents 0}} · 赠金折让 {{.Loyalty.BonusDiscountText}}{{end}}</small></div>
+    <div class="pos-figure"><span>储值充消情况</span><strong>{{.Loyalty.RechargeCashText}}</strong><small class="text-muted">赠金 {{.Loyalty.RechargeBonusText}} · POS储值消费 {{.Loyalty.BalanceConsumedText}}{{if gt .Loyalty.BalancePassBuyCents 0}} · 储值购卡 {{.Loyalty.BalancePassBuyText}}{{end}}{{if ne .Loyalty.BalanceAdjustCents 0}} · 调账 {{.Loyalty.BalanceAdjustText}}{{end}}</small></div>
     {{if or (gt .Loyalty.FreeFlowRevenueCents 0) (gt .Loyalty.FreeFlowCups 0)}}
     <div class="pos-figure"><span>畅饮实收 / 出杯</span><strong>{{.Loyalty.FreeFlowRevenueText}}</strong><small class="text-muted">畅饮记账 {{.Loyalty.FreeFlowCups}} 杯</small></div>
     {{end}}
-    <div class="pos-figure"><span>会员负债快照</span><strong>{{.Loyalty.TotalBalanceLiabilityText}}</strong><small class="text-muted">{{.Loyalty.TotalMembers}} 位会员 · {{.Loyalty.ActivePasses}} 张有效月卡</small></div>
+    <div class="pos-figure"><span>会员负债快照</span><strong>{{.Loyalty.TotalBalanceLiabilityText}}</strong><small class="text-muted">月卡递延负债 {{.Loyalty.PassDeferredLiabilityText}} · {{.Loyalty.TotalMembers}} 位会员 · {{.Loyalty.ActivePasses}} 张有效月卡</small></div>
   </div>
 </section>
 {{end}}
@@ -225,17 +240,17 @@
 <section class="card overview-notes" aria-labelledby="notes-title">
   <h2 id="notes-title"><i class="bi bi-info-circle" aria-hidden="true"></i>统计口径说明</h2>
   <ul>
-    <li>统计日期按酒吧营业日划分（北京时间当日 07:00 至次日 07:00，例如 01-11 统计 01-11 07:00 至 01-12 07:00）。</li>
-    <li>销售走势图表与按日趋势明细已归入工作空间<a href="/admin/analytics">数据分析</a>页面。</li>
-    <li>POS 实收按支付流水统计，同一张订单拆分付款时有收款订单数计 1 单、支付笔数按实际付款次数累计，未付款不计。</li>
-    <li>毛利＝营业额 − 商品成本，<strong>不是净利润</strong>（未扣人工、房租、水电、损耗）。</li>
-    <li>库存状态与告警为当前快照（在售酒桶已售超 50% 或零售库存 ≤ 3 件），不随上方时间筛选变化。</li>
-    <li>明细见<a href="/admin/records">销售订单记录</a>与<a href="/admin/records/operations">营运流水</a>。</li>
+    <li>统计日期按酒吧营业日划分（北京时间当日 07:00 至次日 07:00，例如 01-11 统计 01-11 07:00 至 01-12 07:00），已冲正退款订单自动扣除。</li>
+    <li>销售走势、具体活动（月卡/畅饮/折扣/储值）盈亏与按日趋势明细已归入<a href="/admin/analytics">数据分析</a>页面。</li>
+    <li>POS 实收按未冲正支付流水统计，拆分为外部渠道实收与储值余额扣款；0 元核销笔数计入支付笔数但不计入客单价分母。</li>
+    <li>营业额采用权责发生口径（含月卡按核销杯数折算、扣除储值赠金消耗折让）；储值购月卡与 POS 储值消费分列；月卡未履约余额单列为递延负债。</li>
+    <li>毛利＝营业额 − 商品成本（含结桶当日冻结的余量损耗或超容冲回分录），<strong>不是净利润</strong>（未扣人工、房租、水电）。</li>
+    <li>库存状态与告警为当前快照（在售酒桶已售超 50% 或零售库存 ≤ 3 件），不随上方时间筛选变化；明细见<a href="/admin/records">销售订单记录</a>与<a href="/admin/records/operations">营运流水</a>。</li>
   </ul>
 </section>
 
 {{if not .InvalidPeriod}}
-{{if .POS.Orders}}<script type="application/json" id="pos-hours-data">{{.POS.HoursJSON}}</script>{{end}}
+{{if or .POS.Orders .POS.Payments}}<script type="application/json" id="pos-hours-data">{{.POS.HoursJSON}}</script>{{end}}
 {{end}}
 {{end}}
 

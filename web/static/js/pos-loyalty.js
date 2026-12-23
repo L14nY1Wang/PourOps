@@ -1,6 +1,66 @@
 (() => {
   const money = c => '¥ ' + (c % 100 ? (c / 100).toFixed(2) : c / 100);
   const newIdemKey = () => 'pos-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  const READ_TIMEOUT_MS = 8000;
+  const WRITE_TIMEOUT_MS = 15000;
+
+  function fetchWithTimeout(url, opts = {}, timeoutMs = READ_TIMEOUT_MS, externalSignal = null) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    let timer = null;
+    const onExternalAbort = () => {
+      if (timer != null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (ctrl) ctrl.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else if (typeof externalSignal.addEventListener === 'function') {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    if (!(externalSignal && externalSignal.aborted)) {
+      timer = setTimeout(() => {
+        timer = null;
+        timedOut = true;
+        if (ctrl) ctrl.abort();
+      }, timeoutMs);
+    }
+
+    const headers = Object.assign(
+      { 'Accept': 'application/json', 'X-Requested-With': 'fetch' },
+      opts.headers || {},
+    );
+    const reqOpts = Object.assign({}, opts, {
+      headers,
+      signal: ctrl ? ctrl.signal : (externalSignal || undefined),
+    });
+
+    return fetch(url, reqOpts).then(
+      resp => {
+        clearTimeout(timer);
+        if (externalSignal && typeof externalSignal.removeEventListener === 'function') {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+        return resp;
+      },
+      err => {
+        clearTimeout(timer);
+        if (externalSignal && typeof externalSignal.removeEventListener === 'function') {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+        if (timedOut && !(externalSignal && externalSignal.aborted)) {
+          const te = new Error('请求超时');
+          te.name = 'TimeoutError';
+          throw te;
+        }
+        throw err;
+      },
+    );
+  }
 
   function buildMemberMeta(m) {
     if (!m) return '';
@@ -129,11 +189,21 @@
 
     async function readJSON(resp, fallbackErr) {
       const text = await resp.text();
+      let parsed = null;
       try {
-        return JSON.parse(text);
+        parsed = JSON.parse(text);
       } catch (e) {
-        return { error: resp.ok ? '登录状态已失效，请刷新页面重试' : fallbackErr };
+        parsed = null;
       }
+      if (resp.status === 401) {
+        const base = parsed && parsed.error ? String(parsed.error) : '登录已过期';
+        const msg = base.includes('重新登录') ? base : `${base}，请重新登录`;
+        return { error: msg, authExpired: true };
+      }
+      if (parsed && typeof parsed === 'object') {
+        return parsed;
+      }
+      return { error: resp.ok ? '登录状态已失效，请刷新页面重试' : fallbackErr };
     }
 
     function hasEnoughQuery(q) {
@@ -248,10 +318,26 @@
       }
     }
 
-    function renderPreviewError(msg) {
+    function renderPreviewError(msg, opts = {}) {
       if (previewErr) {
-        previewErr.hidden = !msg;
-        previewErr.textContent = msg || '';
+        previewErr.textContent = '';
+        if (!msg) {
+          previewErr.hidden = true;
+        } else {
+          previewErr.hidden = false;
+          const span = document.createElement('span');
+          span.textContent = msg;
+          previewErr.appendChild(span);
+          if (opts.retryable !== false) {
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = 'mini preview-retry-btn';
+            retryBtn.dataset.retryPreview = '1';
+            retryBtn.textContent = '重试算价';
+            retryBtn.addEventListener('click', () => schedulePreview(0));
+            previewErr.appendChild(retryBtn);
+          }
+        }
       }
       if (msg) {
         if (selGross) selGross.hidden = true;
@@ -299,27 +385,40 @@
       body.set('method', selectedMethod());
 
       try {
-        const resp = await fetch(`/pos/order/${orderID}/preview`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'fetch' },
-          body: body.toString(),
-          signal: previewCtrl ? previewCtrl.signal : undefined,
-        });
+        const resp = await fetchWithTimeout(
+          `/pos/order/${orderID}/preview`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString(),
+          },
+          READ_TIMEOUT_MS,
+          previewCtrl ? previewCtrl.signal : null,
+        );
         const data = await readJSON(resp, '算价失败，请核对优惠设置');
         if (seq !== previewSeq) return;
         if (!resp.ok || data.error) {
-          renderPreviewError(data.error || '算价失败，请核对优惠设置');
+          renderPreviewError(data.error || '算价失败，请核对优惠设置', { retryable: !data.authExpired });
           return;
         }
-        if (data.member) {
-          currentMember = data.member;
-          syncMemberUI(false);
+        if (Object.prototype.hasOwnProperty.call(data, 'member')) {
+          if (data.member) {
+            currentMember = data.member;
+            syncMemberUI(false);
+          } else if (currentMember) {
+            currentMember = null;
+            syncMemberUI(false);
+          }
         }
         renderPreview(data.pricing);
       } catch (err) {
         if (err && err.name === 'AbortError') return;
         if (seq !== previewSeq) return;
-        renderPreviewError('算价请求失败，请检查网络后重试');
+        if (err && err.name === 'TimeoutError') {
+          renderPreviewError('算价请求超时，请点击重试', { retryable: true });
+          return;
+        }
+        renderPreviewError('算价请求失败，请检查网络后重试', { retryable: true });
       }
     }
 
@@ -347,15 +446,15 @@
       const body = new URLSearchParams();
       body.set('member_id', memberID ? String(memberID) : '0');
       try {
-        const resp = await fetch(`/pos/order/${orderID}/member`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'X-Requested-With': 'fetch',
-            'Accept': 'application/json',
+        const resp = await fetchWithTimeout(
+          `/pos/order/${orderID}/member`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString(),
           },
-          body: body.toString(),
-        });
+          WRITE_TIMEOUT_MS,
+        );
         const data = await readJSON(resp, '绑定会员失败');
         if (seq !== bindSeq) return;
         if (!resp.ok || data.error) {
@@ -369,6 +468,10 @@
         schedulePreview(0);
       } catch (err) {
         if (seq !== bindSeq) return;
+        if (err && err.name === 'TimeoutError') {
+          renderMemberError('绑定会员超时，请检查网络后重试');
+          return;
+        }
         renderMemberError('网络错误或登录已失效，请刷新页面重试');
       }
     }
@@ -420,15 +523,22 @@
           if (searchCtrl) searchCtrl.abort();
           searchCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
           try {
-            const resp = await fetch(`/pos/members/search?q=${encodeURIComponent(q)}`, {
-              signal: searchCtrl ? searchCtrl.signal : undefined,
-            });
+            const resp = await fetchWithTimeout(
+              `/pos/members/search?q=${encodeURIComponent(q)}`,
+              {},
+              READ_TIMEOUT_MS,
+              searchCtrl ? searchCtrl.signal : null,
+            );
             const data = await readJSON(resp, '检索会员失败');
             if (seq !== searchSeq) return;
             renderSearchResults(data.members || [], data.error || '');
           } catch (err) {
             if (err && err.name === 'AbortError') return;
             if (seq !== searchSeq) return;
+            if (err && err.name === 'TimeoutError') {
+              renderSearchResults([], '检索会员超时，请稍后重试');
+              return;
+            }
             renderSearchResults([], '检索会员失败，请检查网络后重试');
           }
         }, 180);
@@ -549,6 +659,8 @@
       const modalForm = document.getElementById('member-modal-form');
       const modalModeInput = document.getElementById('modal-mode-input');
       const modalIdemInput = document.getElementById('modal-idem-input');
+      const modalNameInput = document.getElementById('modal-member-name');
+      const modalPhoneInput = document.getElementById('modal-member-phone');
       const quickFields = document.getElementById('modal-quick-fields');
       const rechargeFields = document.getElementById('modal-recharge-fields');
       const passFields = document.getElementById('modal-pass-fields');
@@ -557,14 +669,39 @@
       const passPlanSelect = document.getElementById('modal-pass-plan');
       const passMethodSelect = document.getElementById('modal-pass-method');
       const modalSubmitBtn = document.getElementById('member-modal-submit');
+      const closeBtns = Array.from(document.querySelectorAll('[data-close-member-modal]'));
+      const draftIdemKeys = new Map();
+      let modalBusy = false;
+
+      const draftScope = mode => (mode === 'quick'
+        ? 'quick'
+        : `${mode}:${currentMember ? currentMember.id : 0}`);
+
+      const ensureDraftIdemKey = mode => {
+        const scope = draftScope(mode);
+        let key = draftIdemKeys.get(scope);
+        if (!key) {
+          key = newIdemKey();
+          draftIdemKeys.set(scope, key);
+        }
+        return key;
+      };
+
+      const setModalBusy = busy => {
+        modalBusy = busy;
+        if (modalSubmitBtn) modalSubmitBtn.disabled = busy;
+        closeBtns.forEach(btn => { btn.disabled = busy; });
+      };
 
       function openModal(mode) {
+        if (modalBusy) return;
+        if (mode !== 'quick' && !currentMember) return;
         if (modalErr) {
           modalErr.hidden = true;
           modalErr.textContent = '';
         }
         if (modalModeInput) modalModeInput.value = mode;
-        if (modalIdemInput) modalIdemInput.value = newIdemKey();
+        if (modalIdemInput) modalIdemInput.value = ensureDraftIdemKey(mode);
         if (quickFields) quickFields.hidden = mode !== 'quick';
         if (rechargeFields) rechargeFields.hidden = mode === 'pass';
         if (passFields) passFields.hidden = mode === 'recharge';
@@ -580,17 +717,17 @@
         if (mode === 'quick') {
           if (modalTitle) modalTitle.textContent = '快捷会员建档 / 开卡';
           if (modalSubmitBtn) modalSubmitBtn.textContent = '创建并绑定本单';
+          if (modalNameInput) modalNameInput.value = '';
+          if (modalPhoneInput) modalPhoneInput.value = '';
           if (payAmtInput) payAmtInput.value = '';
           if (bonusAmtInput) bonusAmtInput.value = '';
           if (passPlanSelect) passPlanSelect.value = '';
         } else if (mode === 'recharge') {
-          if (!currentMember) return;
           if (modalTitle) modalTitle.textContent = `储值充值 · ${currentMember.name}`;
           if (modalSubmitBtn) modalSubmitBtn.textContent = '确认充值';
           if (payAmtInput) payAmtInput.value = '';
           if (bonusAmtInput) bonusAmtInput.value = '';
         } else {
-          if (!currentMember) return;
           if (modalTitle) modalTitle.textContent = `办理/续费月卡 · ${currentMember.name}`;
           if (modalSubmitBtn) modalSubmitBtn.textContent = '确认办理月卡';
         }
@@ -601,12 +738,18 @@
       document.querySelectorAll('[data-open-member-modal]').forEach(btn => {
         btn.addEventListener('click', () => openModal(btn.dataset.openMemberModal));
       });
-      document.querySelectorAll('[data-close-member-modal]').forEach(btn => {
+      closeBtns.forEach(btn => {
         btn.addEventListener('click', () => {
+          if (modalBusy) return;
           if (typeof modal.close === 'function') modal.close();
           else modal.removeAttribute('open');
         });
       });
+      if (typeof modal.addEventListener === 'function') {
+        modal.addEventListener('cancel', ev => {
+          if (modalBusy) ev.preventDefault();
+        });
+      }
       const presetBtns = Array.from(modal.querySelectorAll('[data-preset-pay]'));
       presetBtns.forEach(btn => {
         btn.addEventListener('click', () => {
@@ -626,7 +769,12 @@
       if (modalForm) {
         modalForm.addEventListener('submit', async ev => {
           ev.preventDefault();
+          if (modalBusy) return;
           const mode = modalModeInput ? modalModeInput.value : 'quick';
+          if (mode !== 'quick' && !currentMember) return;
+          const scope = draftScope(mode);
+          const idemKey = (modalIdemInput && modalIdemInput.value) ? modalIdemInput.value : ensureDraftIdemKey(mode);
+          if (modalIdemInput) modalIdemInput.value = idemKey;
           if (modalErr) modalErr.hidden = true;
           const fd = new FormData(modalForm);
           const body = new URLSearchParams();
@@ -641,29 +789,33 @@
             body.set('pass_plan_id', fd.get('pass_plan_id') || '');
             body.set('pass_method', fd.get('pass_method') || 'qr');
             body.set('order_id', orderID);
-            body.set('idempotency_key', fd.get('idempotency_key') || '');
+            body.set('idempotency_key', idemKey);
           } else if (mode === 'recharge') {
             url = `/pos/members/${currentMember.id}/recharge`;
             body.set('pay_amount', fd.get('pay_amount') || '');
             body.set('bonus_amount', fd.get('bonus_amount') || '');
             body.set('pay_method', fd.get('recharge_method') || 'qr');
             body.set('note', fd.get('note') || '');
-            body.set('idempotency_key', fd.get('idempotency_key') || '');
+            body.set('idempotency_key', idemKey);
           } else {
             url = `/pos/members/${currentMember.id}/pass`;
             body.set('plan_id', fd.get('pass_plan_id') || '');
             body.set('pay_method', fd.get('pass_method') || 'qr');
             body.set('note', fd.get('note') || '');
-            body.set('idempotency_key', fd.get('idempotency_key') || '');
+            body.set('idempotency_key', idemKey);
           }
 
-          if (modalSubmitBtn) modalSubmitBtn.disabled = true;
+          setModalBusy(true);
           try {
-            const resp = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'fetch' },
-              body: body.toString(),
-            });
+            const resp = await fetchWithTimeout(
+              url,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: body.toString(),
+              },
+              WRITE_TIMEOUT_MS,
+            );
             const data = await readJSON(resp, '操作失败，请重试');
             if (!resp.ok || data.error) {
               if (modalErr) {
@@ -672,19 +824,22 @@
               }
               return;
             }
+            draftIdemKeys.delete(scope);
             currentMember = data.member || currentMember;
             syncMemberUI(true);
-            modalForm.reset();
+            if (typeof modalForm.reset === 'function') modalForm.reset();
             if (typeof modal.close === 'function') modal.close();
             else modal.removeAttribute('open');
             schedulePreview(0);
           } catch (err) {
             if (modalErr) {
               modalErr.hidden = false;
-              modalErr.textContent = '网络错误，请重试';
+              modalErr.textContent = (err && err.name === 'TimeoutError')
+                ? '提交超时，请勿切换草稿，直接重试以防重复扣款'
+                : '网络错误，请重试';
             }
           } finally {
-            if (modalSubmitBtn) modalSubmitBtn.disabled = false;
+            setModalBusy(false);
           }
         });
       }

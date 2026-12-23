@@ -7,6 +7,11 @@
   </div>
   <div class="heading-actions">
     <span class="date-label"><i class="bi bi-cup-straw" aria-hidden="true"></i>共 {{len .Rows}} 款</span>
+    {{if .ShowArchived}}
+    <a class="button button--secondary" href="/admin/beers">仅看在库酒款</a>
+    {{else}}
+    <a class="button button--secondary" href="/admin/beers?archived=1">查看已归档</a>
+    {{end}}
     <a class="button button--primary" href="/admin/beers/purchase"><i class="bi bi-plus-lg" aria-hidden="true"></i>新增进货</a>
   </div>
 </div>
@@ -37,10 +42,10 @@
             <td class="wrap-cell">
               <div class="beer-cell">
                 <div class="beer-thumb" aria-hidden="true">
-                  {{if .PosterURL}}<img src="{{.PosterURL}}" alt="" loading="lazy" onerror="this.remove()">{{else}}<i class="bi bi-cup-straw"></i>{{end}}
+                  {{if .PosterURL}}<img src="{{.PosterURL}}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">{{else}}<i class="bi bi-cup-straw"></i>{{end}}
                 </div>
                 <div class="beer-info">
-                  <div class="beer-title">{{.Brewery}}{{if .Brewery}} · {{end}}{{.Name}}</div>
+                  <div class="beer-title">{{.Brewery}}{{if .Brewery}} · {{end}}{{.Name}}{{if .Archived}} <span class="badge bg-secondary ms-1">已归档</span>{{end}}</div>
                   {{if or .Style .Category}}<div class="text-muted small">{{if .Style}}{{.Style}}{{else}}未填风格{{end}}{{if .Category}} · {{.CategoryName}}{{end}}</div>{{end}}
                 </div>
               </div>
@@ -67,6 +72,7 @@
                 <div class="text-muted small mt-1">
                   {{.SoldCups}} 杯 · {{.SoldML}}ml · 营收 {{.Revenue}} · 盈亏
                   <strong class="{{if .Profitable}}text-success{{else}}text-danger{{end}}">{{.Profit}}</strong>
+                  {{if .HasPromoPours}} · 含畅饮/月卡 {{.PromoCups}} 杯（原价 {{.PromoGrossText}}）{{end}}
                 </div>
                 {{if $row.Stock}}<div class="text-muted small">库内还有 <strong>{{$row.Stock}}</strong> 桶待开</div>{{end}}
               {{else}}
@@ -80,15 +86,18 @@
                   <span>上次结桶</span>
                   <span class="verdict-pill {{$le.VerdictPillClass}}">{{$le.VerdictLabel}}</span>
                   <strong class="{{if .Profitable}}text-success{{else}}text-danger{{end}}">{{.Profit}}</strong>
-                  <span>（出酒 {{$le.ActualYieldPct}}%）· <a href="/admin/kegs/{{.ID}}">复盘</a></span>
+                  <span>（出酒 {{$le.ActualYieldPct}}%{{if .HasPromoPours}} · 含畅饮/月卡 {{.PromoCups}} 杯{{end}}）· <a href="/admin/kegs/{{.ID}}">复盘</a></span>
                 </div>
                 {{end}}
               {{end}}
             </td>
             <td>
               <div class="d-flex flex-wrap gap-2 align-items-center">
+                {{if .Archived}}
+                <span class="text-muted small">已归档{{if .ArchivedText}} · {{.ArchivedText}}{{end}}</span>
+                {{else}}
                 {{if .OnScreen}}
-                <form class="inline-form" method="post" action="/admin/beers/{{.ID}}/untap" onsubmit="return confirm('下架「{{.Name}}」？这一桶会记录为停售。')">
+                <form class="inline-form" method="post" action="/admin/beers/{{.ID}}/untap" data-confirm="下架「{{.Name}}」？这一桶会记录为停售。">
                   <button class="button button--secondary button--sm" type="submit"><i class="bi bi-stop-circle" aria-hidden="true"></i>下架</button>
                 </form>
                 {{end}}
@@ -98,12 +107,22 @@
                   <button class="button button--primary button--sm" type="submit">{{if .OnScreen}}开桶{{else}}上架{{end}}</button>
                 </form>
                 {{end}}
+                {{end}}
               </div>
             </td>
             <td class="num">
               <div class="table-actions">
                 <a class="button button--secondary button--sm" href="/admin/beers/{{.ID}}/edit">编辑</a>
-                <form class="inline-form" method="post" action="/admin/beers/{{.ID}}/delete" onsubmit="return confirm('删除「{{.Name}}」？')">
+                {{if .Archived}}
+                <form class="inline-form" method="post" action="/admin/beers/{{.ID}}/unarchive" data-confirm="取消归档「{{.Name}}」并恢复到日常酒单？">
+                  <button class="button button--secondary button--sm" type="submit">取消归档</button>
+                </form>
+                {{else if not .Keg}}
+                <form class="inline-form" method="post" action="/admin/beers/{{.ID}}/archive" data-confirm="将「{{.Name}}」归档移出日常酒单？历史酒桶与订单记录完整保留，可随时取消归档。">
+                  <button class="button button--secondary button--sm" type="submit">归档</button>
+                </form>
+                {{end}}
+                <form class="inline-form" method="post" action="/admin/beers/{{.ID}}/delete" data-confirm="删除「{{.Name}}」？">
                   <button class="button button--danger-soft button--sm" type="submit">删除</button>
                 </form>
               </div>

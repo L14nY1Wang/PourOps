@@ -132,13 +132,13 @@
 <div class="card mb-3">
   <div class="card-body">
     <div class="panel-heading">
-      <div><h2>持有月卡</h2><p>按 07:00–次日 07:00 营业日计次，退卡或作废请点右侧「作废」</p></div>
+      <div><h2>持有月卡</h2><p>按 07:00–次日 07:00 营业日计次，退卡或作废请点右侧「退卡 / 作废」选择按未核销余值、不退款或自定义金额结算</p></div>
     </div>
     {{if .Passes}}
     <div class="table-responsive">
       <table class="table table-hover align-middle mb-0">
         <thead class="table-light">
-          <tr><th>方案</th><th>规则</th><th>付款</th><th class="num">今日 / 累计已用</th><th>有效期</th><th>状态</th><th class="num">操作</th></tr>
+          <tr><th>方案</th><th>规则</th><th>付款</th><th class="num">今日 / 累计已用</th><th>折算 / 余值 / 退款</th><th>有效期</th><th>状态</th><th class="num">操作</th></tr>
         </thead>
         <tbody>
         {{range .Passes}}
@@ -147,13 +147,27 @@
             <td class="text-muted small">{{.ScopeText}} · {{.BenefitTypeText}}{{if .HasFreeQuota}} · 日限{{.DailyLimit}}杯{{if gt .TotalLimit 0}}/共{{.TotalLimit}}杯{{end}}{{end}}{{if .HasDiscount}} · {{.DiscountText}}{{end}}</td>
             <td>{{.PriceText}} <small class="text-muted">({{.PayMethodText}})</small></td>
             <td class="num mono-num">{{.UsedToday}} / {{.UsedTotal}} 杯</td>
+            <td class="small">
+              <div>已折算 <strong class="mono-num">{{.RecognizedText}}</strong> · 余值 <strong class="mono-num" data-cents-format="{{.RemainingValueCents}}">{{if eq .RemainingValueCents 0}}¥ 0{{else if eq .RemainingValueCents .PriceCents}}{{.PriceText}}{{else}}{{.PriceText}} − {{.RecognizedText}}{{end}}</strong></div>
+              {{if gt .RefundCents 0}}<div class="text-danger">已退 <strong class="mono-num">{{.RefundText}}</strong>{{if .RefundedAt}}（{{.RefundedText}}）{{end}}{{if .RefundNote}} · {{.RefundNote}}{{end}}</div>{{end}}
+            </td>
             <td class="small mono-num">{{.StartsText}} 至 {{.ExpiresText}}</td>
             <td><span class="badge {{.StatusBadgeClass}}">{{.StatusLabel}}</span></td>
             <td class="num">
               {{if and (eq .Status "active") (not .IsExpired)}}
-              <form class="inline-form" method="post" action="/admin/members/{{$.Detail.Member.ID}}/passes/{{.ID}}/revoke" onsubmit="return confirm('确认作废该月卡？作废后不可恢复。')">
-                <button class="button button--danger-soft button--sm" type="submit">作废</button>
-              </form>
+              <details class="d-inline-block text-start">
+                <summary class="button button--danger-soft button--sm">退卡 / 作废</summary>
+                <form class="mt-2 p-2 border rounded bg-light-subtle d-flex flex-column gap-2" style="min-width:220px" method="post" action="/admin/members/{{$.Detail.Member.ID}}/passes/{{.ID}}/revoke" data-confirm="确认作废月卡「{{.PlanName}}」并按所选方式处理退款？操作不可恢复。">
+                  <select class="form-select form-select-sm" name="refund_mode" data-refund-mode aria-label="退卡方式">
+                    <option value="auto">按未核销余值退款</option>
+                    <option value="none">仅作废不退款</option>
+                    <option value="custom">自定义退款金额</option>
+                  </select>
+                  <input class="form-control form-control-sm" type="text" inputmode="decimal" name="refund_yuan" data-refund-custom placeholder="自定义退款额（元）" aria-label="自定义退款金额（元）" hidden>
+                  <input class="form-control form-control-sm" type="text" name="note" maxlength="200" placeholder="退卡/作废备注（选填）" aria-label="退卡或作废备注">
+                  <button class="button button--danger-soft button--sm" type="submit">确认作废</button>
+                </form>
+              </details>
               {{end}}
             </td>
           </tr>
@@ -268,6 +282,29 @@
 {{define "scripts"}}
 <script>
 (() => {
+  const formatCents = c => {
+    const n = Number(c);
+    if (!Number.isFinite(n)) return '';
+    return '¥ ' + (n % 100 === 0 ? String(n / 100) : (n / 100).toFixed(2));
+  };
+  document.querySelectorAll('[data-cents-format]').forEach(el => {
+    const txt = formatCents(el.dataset.centsFormat);
+    if (txt) el.textContent = txt;
+  });
+  document.querySelectorAll('[data-refund-mode]').forEach(sel => {
+    const form = sel.closest('form');
+    const customInput = form ? form.querySelector('[data-refund-custom]') : null;
+    const syncCustom = () => {
+      if (!customInput) return;
+      const isCustom = sel.value === 'custom';
+      customInput.hidden = !isCustom;
+      customInput.required = isCustom;
+      if (!isCustom) customInput.value = '';
+    };
+    sel.addEventListener('change', syncCustom);
+    syncCustom();
+  });
+
   const pay = document.getElementById('rc-pay');
   const bonus = document.getElementById('rc-bonus');
   document.querySelectorAll('[data-fill-recharge]').forEach(btn => {

@@ -41,6 +41,9 @@
       <strong>{{if .Keg.FinishedAt}}下架结桶盈利复盘{{else if .Keg.TappedAt}}在售盈利诊断{{else}}开桶前盈亏测算{{end}}</strong>
     </div>
     <p class="keg-verdict-desc">{{$econ.Diagnosis}}</p>
+    {{if .Keg.HasPromoPours}}
+    <p class="keg-verdict-desc text-muted small mt-2 mb-0"><i class="bi bi-info-circle me-1" aria-hidden="true"></i>本桶含畅饮/月卡消耗 <strong>{{.Keg.PromoCups}}</strong> 杯（{{.Keg.PromoPoursML}}ml · 折合原价 {{.Keg.PromoGrossText}}），单桶实收按 ¥0 记账；月卡按核销折算营收与畅饮汇总盈亏请前往<a href="/admin/analytics">数据分析</a>查看。</p>
+    {{end}}
   </div>
 </div>
 
@@ -153,7 +156,7 @@
             <td class="num"><strong>{{.Amount}}</strong></td>
             <td class="num">
               {{if and .CanVoid (not $.Keg.FinishedAt)}}
-              <form class="inline-form" method="post" action="/admin/pours/{{.ID}}/delete" onsubmit="return confirm('确定撤销这笔手工售出记录吗？');">
+              <form class="inline-form" method="post" action="/admin/pours/{{.ID}}/delete" data-confirm="确定撤销这笔手工售出记录吗？">
                 <input type="hidden" name="keg_id" value="{{.KegID}}">
                 <button class="button button--danger-soft button--sm" type="submit">撤销</button>
               </form>

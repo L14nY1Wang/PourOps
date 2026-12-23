@@ -13,14 +13,14 @@
 
 <div class="stats-grid">
   <div class="card stat-card stat-card--ink">
-    <div class="stat-top"><span>已开桶总营收</span><i class="bi bi-cash-coin" aria-hidden="true"></i></div>
-    <strong class="stat-value">{{.KegSummary.TotalRevenueText}}</strong>
-    <div class="stat-meta">已开进价 <strong>{{.KegSummary.TotalCostText}}</strong>{{if gt .KegSummary.StockCostCents 0}} · 在库待开 <strong>{{.KegSummary.StockCostText}}</strong>{{end}} · 在售 {{.KegSummary.ActiveCount}} / 已结 {{.KegSummary.FinishedCount}} / 待开 {{.KegSummary.UntappedCount}}</div>
+    <div class="stat-top"><span>已结桶实盈亏</span><i class="bi bi-graph-up-arrow" aria-hidden="true"></i></div>
+    <strong class="stat-value">{{.KegSummary.FinishedProfitText}}</strong>
+    <div class="stat-meta">已结 {{.KegSummary.FinishedCount}} 桶 · 营收 <strong>{{.KegSummary.FinishedRevenueText}}</strong> / 进价 <strong>{{.KegSummary.FinishedCostText}}</strong> · 毛利率 <strong>{{.KegSummary.FinishedMarginText}}</strong>{{if gt .KegSummary.FinishedUncostedCount 0}}（不含 {{.KegSummary.FinishedUncostedCount}} 桶待填成本）{{end}}</div>
   </div>
   <div class="card stat-card">
-    <div class="stat-top"><span>已开桶整桶盈亏</span><i class="bi bi-graph-up-arrow {{if .KegSummary.TotalProfitable}}stat-icon--success{{else}}stat-icon--danger{{end}}" aria-hidden="true"></i></div>
-    <strong class="stat-value {{if .KegSummary.TotalProfitable}}text-success{{else}}text-danger{{end}}">{{.KegSummary.TotalProfitText}}</strong>
-    <div class="stat-meta">综合毛利率 <strong>{{.KegSummary.MarginText}}</strong>{{if gt .KegSummary.UncostedCount 0}}（不含 {{.KegSummary.UncostedCount}} 桶待填成本）{{end}}</div>
+    <div class="stat-top"><span>在售桶投入 / 回收</span><i class="bi bi-cash-coin stat-icon--success" aria-hidden="true"></i></div>
+    <strong class="stat-value">{{.KegSummary.ActiveRevenueText}} <small class="analytics-share-sub">回收 {{.KegSummary.ActiveRecoveryText}}</small></strong>
+    <div class="stat-meta">在售 {{.KegSummary.ActiveCount}} 桶进价 <strong>{{.KegSummary.ActiveCostText}}</strong>{{if gt .KegSummary.ActiveGapCents 0}} · 距回本差 <strong>{{.KegSummary.ActiveGapText}}</strong>{{end}}{{if gt .KegSummary.StockCostCents 0}} · 待开 {{.KegSummary.UntappedCount}} 桶（<strong>{{.KegSummary.StockCostText}}</strong>）{{end}}{{if gt .KegSummary.ActiveUncostedCount 0}}（不含 {{.KegSummary.ActiveUncostedCount}} 桶待填成本）{{end}}</div>
   </div>
   <div class="card stat-card">
     <div class="stat-top"><span>已下架桶盈利分布</span><i class="bi bi-clipboard-data stat-icon--purple" aria-hidden="true"></i></div>
@@ -31,6 +31,7 @@
     <div class="stat-top"><span>已结桶平均出酒率</span><i class="bi bi-cup-straw stat-icon--amber" aria-hidden="true"></i></div>
     <strong class="stat-value">{{.KegSummary.AvgFinishedYieldText}}</strong>
     <div class="stat-meta">核算标准：{{$cfg.SellablePct}}% 可售（预留 {{sub 100 $cfg.SellablePct}}% 损耗）</div>
+    {{if gt .KegSummary.TotalPromoCups 0}}<div class="stat-meta">含畅饮/月卡出酒 <strong>{{.KegSummary.TotalPromoCups}}</strong> 杯（{{.KegSummary.TotalPromoPoursML}}ml · 折合原价 {{.KegSummary.TotalPromoGrossText}}）</div>{{end}}
   </div>
 </div>
 
@@ -84,6 +85,7 @@
             <td class="num">
               <div><strong>{{$e.ActualYieldPct}}%</strong> <span class="text-muted small">({{.SoldML}} / {{.CapacityML}}ml)</span></div>
               <div class="text-muted small">{{$cfg.SellablePct}}% 可售 {{$e.SellableML}}ml</div>
+              {{if .HasPromoPours}}<div class="text-muted small"><span class="badge bg-info-subtle text-info-emphasis">畅饮/月卡 {{.PromoCups}} 杯 · {{.PromoPoursML}}ml（原价 {{.PromoGrossText}}）</span></div>{{end}}
             </td>
             <td class="num">
               <div><strong>{{.Revenue}}</strong> <span class="text-muted small">/ {{if $e.HasCost}}{{$e.CostText}}{{else}}未填成本{{end}}</span></div>
